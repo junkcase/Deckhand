@@ -7526,6 +7526,13 @@ const UPRICE = new Map(), priceKnown = v => v != null && !isNaN(v);
 const UPFAIL = new Map(), UPRETRY = 30000, upgPriceFailed = n => !UPRICE.has(n) && UPFAIL.has(n);
 const upgPrice = c => { const v = priceOf(c); return priceKnown(v) ? v : UPRICE.has(c.name) ? UPRICE.get(c.name) : null; };
 const upgPriceLooked = c => !priceKnown(priceOf(c)) && priceKnown(upgPrice(c));      // priced from its cheapest printing
+// why a price isn't shown, worded the same in a swap's row and in Compare: still being looked up; the lookup failed (it is tried again
+// later); looked up, and no printing has a price on Scryfall; or, for the card going out (its printing in the deck), it has none
+const upgPriceWhy = (c, looking, inDeck) => inDeck ? (priceKnown(priceOf(c)) ? "" : "No price for this printing") : priceKnown(upgPrice(c)) ? ""
+  : looking ? "Looking up price…" : upgPriceFailed(c.name) ? "Price couldn't be checked" : UPRICE.has(c.name) ? "Price unknown: no printing has a price on Scryfall" : "Price unknown";
+// a price difference as the swap row and Compare show it: none when either price isn't known; $0.00 when they cost the same to the
+// cent (never +$0.00 or −$0.00); otherwise + or − and the amount
+const upgDiffText = dif => dif == null ? "" : Math.round(dif * 100) === 0 ? ` (${money(0)})` : ` (${dif > 0 ? "+" : "−"}${money(Math.abs(dif))})`;
 async function upgCheapest(names) {           // a few names per Scryfall search, each answered by its lowest-priced printing (prefer:usd-low)
   const todo = [...new Set(names)].filter(n => !UPRICE.has(n));
   for (let i = 0; i < todo.length;) {
@@ -7831,7 +7838,8 @@ async function drawUpgrade(d) {
   // being looked up can't pass the cap; with no cap the swaps show now and the prices fill in when the lookup is done
   const tNow = Date.now(), unpriced = [...st.U.meta.values()].filter(c => !priceKnown(priceOf(c)) && !UPRICE.has(c.name) && !(UPFAIL.has(c.name) && tNow - UPFAIL.get(c.name) < UPRETRY)).map(c => c.name);
   const pricing = unpriced.length > 0, lookingUp = new Set(unpriced), pending = need.length > 0 || (pricing && (d.upg.cap ?? null) != null);
-  if (unpriced.length && !st.prices) st.prices = upgCheapest(unpriced).catch(() => {}).finally(() => { st.prices = null; upgRedraw(d); });
+  // (the names being looked up are kept, and an open Compare sheet is drawn again when the answer comes)
+  if (unpriced.length && !st.prices) { st.pricing = lookingUp; st.prices = upgCheapest(unpriced).catch(() => {}).finally(() => { st.prices = null; st.pricing = null; if (st.cmpRedraw) st.cmpRedraw(); upgRedraw(d); }); }
   if (need.length && !st.texts) st.texts = optTexts(need).catch(() => {}).finally(() => { st.texts = null; upgRedraw(d); });
   let SC = null; if (!pending) { try { SC = await upgStrategy(d, st.U); } catch (e) { SC = null; } if ($("#dPane") !== el) return; }     // redrawn meanwhile
   const U = st.U, A = analyzeDeck(d, U, SC), ds = deckStats(d), miss = SC ? SC.missDeck + SC.missCand : 0, cnt = (v, w) => `${v} ${w}${v === 1 ? "" : "s"}`;
@@ -7875,11 +7883,11 @@ async function drawUpgrade(d) {
     return `<div class="swap ${over ? "over" : ""}">
       <div class="swapcards"><button class="sc" data-sinfo="${i}|c"><img loading="lazy" src="${esc(c.img)}" alt=""><span><b>${esc(c.name)}</b><br><span class="small muted">${c.cmc || 0} mana · ${esc(typeOf(c.type))}${s.cut.roles.filter(r => r !== "Creature").length ? " · " + esc(s.cut.roles.filter(r => r !== "Creature").join(", ")) : ""}</span></span></button>
         <span class="arrow">→</span>
-        <button class="sc" data-sinfo="${i}|b"><img loading="lazy" src="${esc(b.img)}" alt=""><span><b>${esc(b.name)}</b><br><span class="small muted">${b.cmc || 0} mana · ${esc(typeOf(b.type))}${s.best.roles.filter(r => r !== "Creature").length ? " · " + esc(s.best.roles.filter(r => r !== "Creature").join(", ")) : ""} · ${money(upgPrice(b))}${upgPriceLooked(b) ? ", cheapest printing" : ""}${s.diff ? ` (${s.diff > 0 ? "+" : "−"}${money(Math.abs(s.diff))})` : ""}</span></span></button></div>
+        <button class="sc" data-sinfo="${i}|b"><img loading="lazy" src="${esc(b.img)}" alt=""><span><b>${esc(b.name)}</b><br><span class="small muted">${b.cmc || 0} mana · ${esc(typeOf(b.type))}${s.best.roles.filter(r => r !== "Creature").length ? " · " + esc(s.best.roles.filter(r => r !== "Creature").join(", ")) : ""} · ${money(upgPrice(b))}${upgPriceLooked(b) ? ", cheapest printing" : ""}${upgDiffText(s.diff)}</span></span></button></div>
       <div class="small"><span class="muted">Why cut:</span> ${s.cut.why.map(esc).join("; ")}.</div>
       <div class="small">${ex.plus.map(x => `<span class="up">+ ${esc(x)}</span>`).join("<br>")}${ex.minus.length ? "<br>" + ex.minus.map(x => `<span class="down">− ${esc(x)}</span>`).join("<br>") : ""}</div>
       ${upgImpactHTML(impact(s.cut, s.best), impState)}
-      ${over ? `<div class="small gold">Over your budget</div>` : unk ? `<div class="small muted">${lookingUp.has(b.name) ? "Looking up price…" : upgPriceFailed(b.name) ? "Price couldn't be checked" : "Price unknown"}</div>` : ""}
+      ${over ? `<div class="small gold">Over your budget</div>` : unk ? `<div class="small muted">${upgPriceWhy(b, lookingUp.has(b.name))}</div>` : ""}
       <div class="row wrap" style="gap:6px"><button class="btn sm primary" data-srep="${i}">Replace</button><button class="btn sm" data-sadd="${i}">Add without cutting</button><button class="btn sm" data-scmp="${i}">Compare${s.alts.length ? " & other options" : ""}</button><button class="btn sm ghost" data-slater="${i}">Later</button><button class="btn sm ghost" data-sno="${i}">Skip</button></div>
       <div class="confirm" id="sconf-${i}" hidden></div></div>`; };
   const hist = (d.history || []).slice().reverse();
@@ -8089,18 +8097,21 @@ function swapCompareSheet(d, s, U) {      // a suggested swap: the card out next
   // each option's impact, worked out now on a copy of the deck as it is; an option can't be applied while its bracket impact isn't known yet
   const state = () => d.format !== "commander" ? "na" : BRK.lists && CMB.data ? "ok" : st.impErr ? "fail" : "pending";
   const impHTML = () => { const base = upgImpactBase(d), stt = state(); return all.map((x, i) => `<div data-cimp="${i}">${upgImpactHTML(upgImpact(d, c.key, x.card, base), stt)}</div>`); };
+  // an option's price as the swap row shows it (its cheapest printing's when that's where it came from), the difference only when both
+  // prices are known, and, when a price isn't shown, why (the row's words); drawn again when a price lookup answers. k: -1 the card going out
+  const priceCell = k => { const x = k < 0 ? c : all[k], isCut = k < 0, pr = isCut ? priceOf(x.card) : upgPrice(x.card), pc = priceOf(c.card), dif = !isCut && priceKnown(pr) && priceKnown(pc) ? pr - pc : null;
+    return { price: `${money(pr)}${!isCut && upgPriceLooked(x.card) ? ", cheapest printing" : ""}${upgDiffText(dif)}`, why: upgPriceWhy(x.card, !isCut && !!st.prices && !!st.pricing && st.pricing.has(x.card.name), isCut) }; };
   const col = (x, isCut) => { const st = x.st, incl = st && st.pot ? st.num / st.pot : null, al = isCut ? null : allocFor(x.card.name, d.id);
-    // an option's price as the swap row shows it (its cheapest printing's when that's where it came from); the difference only when both prices are known
-    const pr = isCut ? priceOf(x.card) : upgPrice(x.card), pc = priceOf(c.card), dif = !isCut && priceKnown(pr) && priceKnown(pc) ? pr - pc : null;
+    const k = isCut ? -1 : all.indexOf(x), pc = priceCell(k), mv = (x.card.cmc || 0) - (c.card.cmc || 0);
     return `<div class="cmpcol"><img src="${esc(x.card.imgN || x.card.img)}" alt=""><b>${esc(x.card.name)}</b>
-      <div class="kv small"><span>Mana value</span><span class="num">${x.card.cmc || 0}${isCut ? "" : ` (${(x.card.cmc || 0) - (c.card.cmc || 0) >= 0 ? "+" : ""}${(x.card.cmc || 0) - (c.card.cmc || 0)})`}</span></div>
+      <div class="kv small"><span>Mana value</span><span class="num">${x.card.cmc || 0}${isCut ? "" : ` (${mv > 0 ? "+" : ""}${mv})`}</span></div>
       <div class="kv small"><span>Colors</span><span>${ciPips(x.card.ci)}</span></div>
       <div class="kv small"><span>Type</span><span>${esc(typeOf(x.card.type))}</span></div>
       <div class="kv small"><span>Role</span><span>${esc(x.roles.filter(r => r !== "Creature").join(", ") || "—")}</span></div>
       <div class="kv small"><span>Synergy</span><span class="num">${sgn(st ? st.syn : null)}</span></div>
       <div class="kv small"><span>In ${esc(U.cmd || "")} decks</span><span class="num">${pct0(incl)}</span></div>
       ${U.theme ? `<div class="kv small"><span>In ${esc(U.theme)} decks</span><span class="num">${pct0(U.tstat.size ? U.tstat.get(x.card.name) || 0 : null)}</span></div>` : ""}
-      <div class="kv small"><span>Price</span><span class="num">${money(pr)}${!isCut && upgPriceLooked(x.card) ? ", cheapest printing" : ""}${dif != null ? ` (${dif >= 0 ? "+" : "−"}${money(Math.abs(dif))})` : ""}</span></div>
+      <div class="kv small"><span>Price</span><span class="num" data-cprice="${k}">${pc.price}</span></div><div class="small muted" data-cwhy="${k}"${pc.why ? "" : " hidden"}>${esc(pc.why)}</div>
       <div class="kv small"><span>Yours</span><span>${isCut ? "in this deck" : al.own ? (shareCopies() || al.free ? `own ${al.own}` : `own ${al.own}, in ${esc(al.where.map(w => w.name).join(", "))}`) : "not owned"}</span></div></div>`; };
   openSheet(`<h2>Compare</h2><p class="small muted">Replacing ${esc(c.card.name)}. Pick the option that suits your deck; the best match isn't right for every deck.</p>
     <div class="cmpgrid">${col(c, true)}${all.map(x => col(x, false)).join("")}</div>
@@ -8108,9 +8119,12 @@ function swapCompareSheet(d, s, U) {      // a suggested swap: the card out next
       <div data-cslot="${i}"></div>
       <div class="row wrap" style="gap:6px;margin-top:6px"><button class="btn sm primary" data-cpick="${i}">Replace with this</button><button class="btn sm" data-cadd="${i}">Add without cutting</button></div></div>`; }).join("")}
       <button class="btn ghost" id="cKeep">Keep ${esc(c.card.name)} (stop suggesting it)</button></div>`, () => { st.cmpRedraw = null; if (tab === "decks") renderDeck(d); });
-  // the impact lines, and the buttons held until the impact is known; drawn again when the bracket data arrives (or fails)
+  // the impact lines, and the buttons held until the impact is known; drawn again when the bracket data arrives (or fails); and the prices,
+  // drawn again when a price lookup answers
   const fill = () => { const h = impHTML(), wait = state() === "pending";
     document.querySelectorAll("[data-cslot]").forEach(e => e.innerHTML = h[+e.dataset.cslot]);
+    document.querySelectorAll("[data-cprice]").forEach(e => { const pc = priceCell(+e.dataset.cprice), w = document.querySelector(`[data-cwhy="${e.dataset.cprice}"]`);
+      e.innerHTML = pc.price; if (w) { w.textContent = pc.why; w.hidden = !pc.why; } });
     document.querySelectorAll("[data-cpick], [data-cadd]").forEach(b => { b.disabled = wait; b.title = wait ? "Checking this swap's impact first" : ""; }); };
   fill(); st.cmpRedraw = () => { if (document.querySelector("[data-cslot]")) fill(); else st.cmpRedraw = null; };
   document.querySelectorAll("[data-cpick]").forEach(b => b.onclick = () => { const x = all[+b.dataset.cpick]; applyUpgrade(d, Object.assign({}, s, { best: x, group: upgGroup({ best: x }, d) }), "replace"); closeSheet(); });
