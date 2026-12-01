@@ -8094,6 +8094,10 @@ function upgReport(d, U, A) {
 }
 function swapCompareSheet(d, s, U) {      // a suggested swap: the card out next to the card in (not the deck-vs-deck compareSheet below)
   const all = [s.best, ...s.alts], c = s.cut, st = upgState[d.id] || {};
+  // changed: one of the sheet's buttons (Replace with this, Add, Keep) changed the deck, so closing draws the deck view again; closing it
+  // without one (Close, or a tap on the background) leaves the tab as it was: an open confirmation, open sections, your place on the page
+  // (updates that arrived while it was open were drawn behind it)
+  let changed = false;
   // each option's impact, worked out now on a copy of the deck as it is; an option can't be applied while its bracket impact isn't known yet
   const state = () => d.format !== "commander" ? "na" : BRK.lists && CMB.data ? "ok" : st.impErr ? "fail" : "pending";
   const impHTML = () => { const base = upgImpactBase(d), stt = state(); return all.map((x, i) => `<div data-cimp="${i}">${upgImpactHTML(upgImpact(d, c.key, x.card, base), stt)}</div>`); };
@@ -8118,7 +8122,7 @@ function swapCompareSheet(d, s, U) {      // a suggested swap: the card out next
     <div class="stack" style="gap:8px;margin-top:10px">${all.map((x, i) => { const ex = upgExplain({ cut: c, best: x, gaps: s.gaps, noCre: i === 0 && s.noCre }, U); return `<div class="box"><b>${esc(x.card.name)}</b><div class="small">${ex.plus.map(t => `<span class="up">+ ${esc(t)}</span>`).join("<br>")}${ex.minus.length ? "<br>" + ex.minus.map(t => `<span class="down">− ${esc(t)}</span>`).join("<br>") : ""}</div>
       <div data-cslot="${i}"></div>
       <div class="row wrap" style="gap:6px;margin-top:6px"><button class="btn sm primary" data-cpick="${i}">Replace with this</button><button class="btn sm" data-cadd="${i}">Add without cutting</button></div></div>`; }).join("")}
-      <button class="btn ghost" id="cKeep">Keep ${esc(c.card.name)} (stop suggesting it)</button></div>`, () => { st.cmpRedraw = null; if (tab === "decks") renderDeck(d); });
+      <button class="btn ghost" id="cKeep">Keep ${esc(c.card.name)} (stop suggesting it)</button></div>`, () => { st.cmpRedraw = null; if (changed && tab === "decks") renderDeck(d); });
   // the impact lines, and the buttons held until the impact is known; drawn again when the bracket data arrives (or fails); and the prices,
   // drawn again when a price lookup answers
   const fill = () => { const h = impHTML(), wait = state() === "pending";
@@ -8127,9 +8131,9 @@ function swapCompareSheet(d, s, U) {      // a suggested swap: the card out next
       e.innerHTML = pc.price; if (w) { w.textContent = pc.why; w.hidden = !pc.why; } });
     document.querySelectorAll("[data-cpick], [data-cadd]").forEach(b => { b.disabled = wait; b.title = wait ? "Checking this swap's impact first" : ""; }); };
   fill(); st.cmpRedraw = () => { if (document.querySelector("[data-cslot]")) fill(); else st.cmpRedraw = null; };
-  document.querySelectorAll("[data-cpick]").forEach(b => b.onclick = () => { const x = all[+b.dataset.cpick]; applyUpgrade(d, Object.assign({}, s, { best: x, group: upgGroup({ best: x }, d) }), "replace"); closeSheet(); });
-  document.querySelectorAll("[data-cadd]").forEach(b => b.onclick = () => { const x = all[+b.dataset.cadd]; applyUpgrade(d, Object.assign({}, s, { best: x, group: upgGroup({ best: x }, d) }), "add"); closeSheet(); });
-  $("#cKeep").onclick = () => { (d.upg.keep = d.upg.keep || []).push(c.card.name); upgLog(d, { text: `Keeping ${c.card.name}`, skip: true }); save(); closeSheet(); };
+  document.querySelectorAll("[data-cpick]").forEach(b => b.onclick = () => { const x = all[+b.dataset.cpick]; changed = true; applyUpgrade(d, Object.assign({}, s, { best: x, group: upgGroup({ best: x }, d) }), "replace"); closeSheet(); });
+  document.querySelectorAll("[data-cadd]").forEach(b => b.onclick = () => { const x = all[+b.dataset.cadd]; changed = true; applyUpgrade(d, Object.assign({}, s, { best: x, group: upgGroup({ best: x }, d) }), "add"); closeSheet(); });
+  $("#cKeep").onclick = () => { changed = true; (d.upg.keep = d.upg.keep || []).push(c.card.name); upgLog(d, { text: `Keeping ${c.card.name}`, skip: true }); save(); closeSheet(); };
 }
 
 const deckTab = {};
