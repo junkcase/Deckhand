@@ -770,6 +770,7 @@ function cardRoles(text, type) {
 }
 const rolesOf = c => (S.roles && S.roles[c.name]) || c.roles || [];
 function slim(c) {
+  noteMeta(c);                                    // paper or digital: remembered for this visit (saved cards don't keep it)
   const f = c.card_faces || [];
   const text = [c.oracle_text || "", ...f.map(x => x.oracle_text || "")].join("\n");
   const type = c.type_line || (f[0] && f[0].type_line) || "";
@@ -814,6 +815,200 @@ function priceOf(card, finish = "nonfoil") {
   const v = p[PKEY[finish]] ?? p.usd ?? p.usd_foil ?? p.usd_etched;
   return v == null ? null : parseFloat(v);
 }
+/* ---- What a price means ----
+   priceOf() above reads whatever is stored. resolvePrice() says what a value is:
+     exact     this printing, in the finish asked for, with a usable price, and known to be a paper card;
+     estimate  another printing (the cheapest paper one), another finish, the English printing of a non-English card, or a printing
+               whose paper/digital status hasn't been checked yet on this visit;
+     pending   still being looked up;
+     unknown   no usable price. Never counted as $0.
+   Modes: "owned" (a copy you have), "replace" (a card you'd need to buy), "quote" (this exact printing: wishlist, lists, search). */
+function validPrice(x) {
+  if (typeof x !== "number" && typeof x !== "string") return null;
+  if (typeof x === "string" && !x.trim()) return null;
+  const v = Number(x); return Number.isFinite(v) && v > 0 ? v : null;     // Number, not parseFloat: "12abc" isn't a price
+}
+// Paper or digital, per printing, from Scryfall's own fields (digital, games). Saved cards don't keep these, so they're
+// remembered here, in memory, for this visit only: from any fresh Scryfall card (slim() notes them) or from verifyPrints().
+const PRINTMETA = new Map();
+const metaComplete = m => !!m && typeof m.digital === "boolean" && Array.isArray(m.games);
+function noteMeta(c) { if (c && c.id && metaComplete(c)) PRINTMETA.set(c.id, { digital: c.digital, games: c.games.slice() }); }
+// "paper", "digital" (digital-only, or not sold in paper), or "unverified" (not known yet). Never guessed from the set or the price.
+function physicalStatus(c, meta) {
+  const m = metaComplete(c) ? c : (meta ? meta(c.id) : PRINTMETA.get(c.id));
+  if (!metaComplete(m)) return "unverified";
+  return m.digital === false && m.games.includes("paper") ? "paper" : "digital";
+}
+const cardOid = c => c.oid || c.oracle_id || (c.card_faces && c.card_faces[0] && c.card_faces[0].oracle_id) || "";
+// May this printing stand in for the card? Paper, not oversized, not gold-bordered (World Championship decks), not a
+// memorabilia set, and the same card (oracle id). Needs a fresh Scryfall card: saved cards don't keep these fields.
+function replacementWhy(p, oid) {
+  const why = [];
+  if (!(p.digital === false && Array.isArray(p.games) && p.games.includes("paper"))) why.push(p.digital === true ? "digital-only" : metaComplete(p) ? "not sold as paper" : "paper status not known");
+  if (p.oversized) why.push("oversized");
+  if (p.border_color === "gold") why.push("gold-bordered");
+  if (p.set_type === "memorabilia") why.push("memorabilia set");
+  if (cardOid(p) !== oid) why.push("different card");
+  return why;
+}
+// The cheapest printing that may stand in for a card: the lowest valid regular price, then (equal prices) the lowest Scryfall id.
+// With no regular price anywhere, the cheapest foil. Never chosen by the order Scryfall happened to list them in.
+function pickCheapest(prints, oid) {
+  const ok = prints.filter(p => !replacementWhy(p, oid).length);
+  const best = key => { const l = ok.filter(p => validPrice((p.prices || {})[key]) != null)
+    .sort((a, b) => validPrice(a.prices[key]) - validPrice(b.prices[key]) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    if (!l.length) return null; const v = validPrice(l[0].prices[key]); return { print: l[0], price: v, ties: l.filter(p => validPrice(p.prices[key]) === v).map(p => p.id) }; };
+  const n = best("usd"); if (n) return { state: "ok", nonfoil: { print: n.print, price: n.price }, foil: null, ties: n.ties };
+  const f = best("usd_foil"); if (f) return { state: "ok", nonfoil: null, foil: { print: f.print, price: f.price }, ties: f.ties };
+  return { state: "none", nonfoil: null, foil: null, ties: [] };
+}
+const PRICE_SRC = "TCGplayer market via Scryfall";
+const PR = (v, status, how, finish, from, why = null) => ({ v, status, why, how, finish, from: from ? { id: from.id, set: from.set, num: from.num, lang: from.lang } : null, src: PRICE_SRC });
+// ctx (all optional): cheapest(card) → the cheapest-printing answer (default: the shared service, which looks it up if needed);
+// english(set, num) → the English printing with that set and number (default: a stored English price, priceFrom "en");
+// printMeta(id) → { digital, games } (default: what this visit has seen)
+function resolvePrice(card, finish = "nonfoil", mode = "owned", ctx = {}) {
+  const key = PKEY[finish]; if (!key) throw new Error("unknown finish " + finish);
+  const cheapest = ctx.cheapest || cheapestAnswer, prices = card.prices || {};
+  if (mode === "replace") return replaceOf(cheapest(card));
+  const phys = physicalStatus(card, ctx.printMeta), fromEn = card.priceFrom === "en";
+  if (mode === "quote") {
+    const none = PR(null, "unknown", "none", null, null, "no-price"), made = card.finishes || [];
+    if (phys === "digital") return none;                                    // never priced as a physical card
+    if (phys === "unverified") {                                            // never shown as exact until checked
+      if (fromEn || (made.length && !made.includes(finish))) return none;
+      const v = validPrice(prices[key]); return v != null ? PR(v, "estimate", "unverified-printing", finish, null) : none;
+    }
+    if (fromEn) return none;                                                // the stored prices belong to another printing
+    if (!made.length || made.includes(finish)) { const v = validPrice(prices[key]); return v != null ? PR(v, "exact", "exact", finish, null) : none; }
+    if (made.length !== 1 || finish === "etched" || made[0] === "etched") return none;
+    const only = made[0], v = validPrice(prices[PKEY[only]]);               // a printing made in one finish only: its own price, labelled
+    return v != null ? PR(v, "estimate", only === "foil" ? "foil-only printing" : "regular-only printing", only, null) : none;
+  }
+  if (mode !== "owned") throw new Error("unknown mode " + mode);
+  const exact = fromEn ? null : validPrice(prices[key]);
+  if (exact != null && phys === "paper") return PR(exact, "exact", "exact", finish, null);
+  if (exact != null && phys === "unverified") return PR(exact, "estimate", "unverified-printing", finish, null);
+  if (card.lang && card.lang !== "en") {                                    // a non-English copy: its English printing, same set and number
+    const en = ctx.english ? ctx.english(card.set, card.num) : (fromEn ? { prices, set: card.set, num: card.num, lang: "en", id: null } : null);
+    const ev = en ? validPrice((en.prices || {})[key]) : null;
+    if (ev != null) return PR(ev, "estimate", "english", finish, en);
+  }
+  if (finish === "nonfoil") {
+    const s = cheapest(card);
+    if (s.state === "pending") return PR(null, "pending", "none", null, null);
+    if (s.state === "failed") return PR(null, "unknown", "none", null, null, "lookup-failed");
+    if (s.nonfoil) return PR(s.nonfoil.price, "estimate", "cheapest-nonfoil", "nonfoil", s.nonfoil.print);
+    return PR(null, "unknown", "none", null, null, "no-price");
+  }
+  if (finish === "foil") {                                                  // a foil copy with no foil price: its own regular price, labelled
+    const rv = fromEn || phys === "digital" ? null : validPrice(prices.usd);
+    return rv != null ? PR(rv, "estimate", "regular-estimate", "nonfoil", card) : PR(null, "unknown", "none", null, null, "no-price");
+  }
+  return PR(null, "unknown", "none", null, null, "no-price");               // etched: its own etched price or nothing
+}
+function replaceOf(s) {
+  if (s.state === "pending") return PR(null, "pending", "none", null, null);
+  if (s.state === "failed") return PR(null, "unknown", "none", null, null, "lookup-failed");
+  if (s.nonfoil) return PR(s.nonfoil.price, "estimate", "cheapest-nonfoil", "nonfoil", s.nonfoil.print);
+  if (s.foil) return PR(s.foil.price, "estimate", "foil-replacement", "foil", s.foil.print);
+  return PR(null, "unknown", "none", null, null, "no-price");
+}
+// Something about prices changed (a lookup finished): screens that show values can listen. Several changes make one call.
+const priceListeners = new Set();
+let priceChangeT = null;
+function priceChanged() { if (priceChangeT || !priceListeners.size) return; priceChangeT = setTimeout(() => { priceChangeT = null; for (const f of priceListeners) try { f(); } catch (e) {} }, 0); }
+
+/* ---- The cheapest-printing lookup, shared by every screen ----
+   For each card name: every printing Scryfall lists as paper with a dollar price, all pages read, then the choice is made here
+   (pickCheapest). Names are looked up together (as many as fit in one search); one request at a time, in the background
+   queue, so anything you're waiting on goes first. Answers are kept in memory for this visit. */
+const PRICESVC = new Map();        // lower-case name → { state: "pending" | "ok" | "none" | "failed", nonfoil, foil, ties, at }
+const svcWant = new Map();         // names asked for and not yet sent: lower-case name → { name, oid }
+let svcFlushT = null, svcBusy = null;
+const svcFront = n => String(n).split(" // ")[0].toLowerCase();
+function cheapestAnswer(card) {
+  const k = String(card.name).toLowerCase(), s = PRICESVC.get(k);
+  if (s && !(s.state === "failed" && Date.now() - s.at > 30000)) return s;
+  wantCheapest([card]); return PRICESVC.get(k);
+}
+function wantCheapest(cards) {
+  for (const c of cards) { const k = String(c.name).toLowerCase(), s = PRICESVC.get(k);
+    if (s && !(s.state === "failed" && Date.now() - s.at > 30000)) continue;
+    PRICESVC.set(k, { state: "pending" }); svcWant.set(k, { name: c.name, oid: cardOid(c) }); }
+  if (svcWant.size && !svcFlushT) svcFlushT = setTimeout(() => { svcFlushT = null; svcRun(); }, 0);
+}
+// every page of one search, in the background queue; "no cards found" is an empty answer, not an error
+async function svcSearchAll(q, params) {
+  const rows = []; let url = `/cards/search?q=${encodeURIComponent(q)}&${params}`;
+  while (url) {
+    let r; try { r = await sf(url, null, { queue: true }); } catch (e) { if (e.status === 404) break; throw e; }
+    for (const c of r.data || []) { noteMeta(c); rows.push(c); }
+    url = r.has_more && r.next_page ? r.next_page : null;
+  }
+  return rows;
+}
+function svcRun() {
+  if (svcBusy) return svcBusy;
+  svcBusy = (async () => {
+    while (svcWant.size) {
+      const todo = [...svcWant.values()]; svcWant.clear();
+      for (let i = 0; i < todo.length;) {
+        let q = "", j = i;
+        for (; j < todo.length && (!q || q.length + todo[j].name.length < 870); j++) q += (q ? " or " : "") + `!"${todo[j].name.replace(/"/g, "")}"`;
+        const batch = todo.slice(i, j); i = j;
+        let rows;
+        try { rows = await svcSearchAll(`(${q}) game:paper -st:memorabilia -border:gold usd>0`, "unique=prints&include_extras=true&order=usd&dir=asc"); }
+        catch (e) { for (const b of batch) PRICESVC.set(b.name.toLowerCase(), { state: "failed", at: Date.now() }); priceChanged(); continue; }
+        for (const b of batch) {
+          const mine = rows.filter(c => svcFront(c.name) === svcFront(b.name));
+          let a = pickCheapest(mine, b.oid);
+          if (!a.nonfoil) {                                                   // no regular price anywhere: look at foil prices too
+            try { a = pickCheapest((await svcSearchAll(`!"${b.name.replace(/"/g, "")}" game:paper include:extras`, "unique=prints&include_extras=true")).filter(c => svcFront(c.name) === svcFront(b.name)), b.oid); }
+            catch (e) { a = { state: "failed" }; }
+          }
+          const keep = x => x ? { print: slim(x.print), price: x.price } : null;
+          PRICESVC.set(b.name.toLowerCase(), a.state === "ok" ? { state: "ok", nonfoil: keep(a.nonfoil), foil: keep(a.foil), ties: a.ties, at: Date.now() } : { state: a.state, at: Date.now() });
+        }
+        priceChanged();
+      }
+    }
+  })().finally(() => { svcBusy = null; if (svcWant.size) svcRun(); });
+  return svcBusy;
+}
+
+/* ---- Checking saved printings: paper or digital ----
+   A saved card shows "estimate · printing not yet verified" until its own Scryfall record says it's a paper card. Lookups go
+   75 at a time, one request at a time, in the background queue; each printing is asked about once per visit. A price update
+   (refreshPrices) fetches the same records, so this waits while one runs and skips whatever it already learned. */
+const VERIFY = { q: new Set(), state: new Map(), busy: false, paused: false };
+function needVerify(ids) {
+  for (const id of ids) if (id && !PRINTMETA.has(id) && !VERIFY.state.has(id)) { VERIFY.state.set(id, "queued"); VERIFY.q.add(id); }
+  verifyKick();
+}
+async function verifyKick() {
+  if (VERIFY.busy || VERIFY.paused || !VERIFY.q.size) return;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return;      // waits for the "online" event
+  VERIFY.busy = true;
+  try {
+    while (VERIFY.q.size && !VERIFY.paused) {
+      const batch = [];
+      for (const id of VERIFY.q) { VERIFY.q.delete(id); if (PRINTMETA.has(id)) { VERIFY.state.delete(id); continue; } VERIFY.state.set(id, "in-flight"); batch.push(id); if (batch.length === 75) break; }
+      if (!batch.length) continue;
+      let r;
+      try { r = await sf("/cards/collection", { identifiers: batch.map(id => ({ id })) }); }
+      catch (e) {                                                                   // try these again in 30 seconds
+        const at = Date.now(); for (const id of batch) VERIFY.state.set(id, { failedAt: at });
+        setTimeout(() => { const again = batch.filter(id => { const s = VERIFY.state.get(id); return s && s.failedAt === at; }); again.forEach(id => VERIFY.state.delete(id)); needVerify(again); }, 30000);
+        continue;
+      }
+      for (const c of r.data || []) noteMeta(c);
+      for (const id of batch) { if (PRINTMETA.has(id)) VERIFY.state.delete(id); else VERIFY.state.set(id, "not_found"); }   // not found, or incomplete: stays unverified
+      priceChanged();
+    }
+  } finally { VERIFY.busy = false; }
+}
+if (typeof window !== "undefined" && window.addEventListener) window.addEventListener("online", () => verifyKick());
 function pips(cost) {
   if (!cost) return "";
   return esc(cost).replace(/\{([^}]+)\}/g, (m, s) => {
@@ -1297,6 +1492,7 @@ function recordPH(k, p) {
 }
 async function refreshPrices(quiet) {
   if (refreshing) return; refreshing = true; refreshMsg = "Updating prices…"; updRefreshBtn();
+  VERIFY.paused = true;                           // the update fetches the same records: printing checks wait, then skip what it learned
   try {
     const ids = new Set();
     Object.values(S.coll).forEach(e => ids.add(e.id));
@@ -1333,7 +1529,7 @@ async function refreshPrices(quiet) {
     S.meta.pricedAt = Date.now(); save();
     toast(hits ? `Prices updated · ${hits} price alert${hits > 1 ? "s" : ""}` : "Prices updated");
   } catch (e) { if (!quiet) toast("Couldn't update prices: " + e.message); }
-  finally { refreshing = false; if (tab === "coll") whenNotTyping(() => { if (tab === "coll") render(); else updRefreshBtn(); }); else updRefreshBtn(); }
+  finally { refreshing = false; VERIFY.paused = false; verifyKick(); if (tab === "coll") whenNotTyping(() => { if (tab === "coll") render(); else updRefreshBtn(); }); else updRefreshBtn(); }
 }
 function updRefreshBtn() { const b = $("#cRefresh"); if (b) { b.disabled = refreshing; b.textContent = refreshing ? refreshMsg : "Update prices"; } }
 function spark(vals) {

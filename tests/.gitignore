@@ -11,3 +11,4 @@ cards.jpg
 *.json
 !package.json
 !package-lock.json
+!real_decks_prices_v3.json
