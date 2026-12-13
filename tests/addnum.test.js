@@ -20,7 +20,9 @@ const newest = n => ALL.filter(c => c.name === n)[0];
   await p.waitForTimeout(400);
   const cards = () => p.evaluate(() => Object.values(S.decks.d.cards).map(c => `${c.qty}× ${c.name} ${c.set.toUpperCase()} #${c.num}`).sort().join(" | "));
   const toastT = () => p.evaluate(() => document.querySelector("#toastRoot").textContent);
-  const type = async (t, how = "Enter") => { await p.fill("#dAdd", ""); await p.click("#dAdd"); await p.keyboard.type(t); await p.waitForTimeout(400); if (how === "Enter") await p.keyboard.press("Enter"); else await p.click("#dAc button"); await p.waitForTimeout(700); };
+  const type = async (t, how = "Enter") => { const t0 = await toastT(), c0 = await cards(); await p.fill("#dAdd", ""); await p.click("#dAdd"); await p.keyboard.type(t); await p.waitForTimeout(400); if (how === "Enter") await p.keyboard.press("Enter"); else await p.click("#dAc button");
+    // wait for the add to finish (a new message or a changed deck), not a fixed time: card lookups can wait behind a background price lookup
+    await p.waitForFunction(([t0, c0]) => document.querySelector("#toastRoot").textContent !== t0 || Object.values(S.decks.d.cards).map(c => `${c.qty}× ${c.name} ${c.set.toUpperCase()} #${c.num}`).sort().join(" | ") !== c0, [t0, c0], { timeout: 5000 }).catch(() => {}); await p.waitForTimeout(150); };
   await type("4 For", "click");
   ok(/4× Forest DOM #266/.test(await cards()) && /Added 4× Forest/.test(await toastT()), "“4 For” → pick Forest from the list → 4 Forests");
   await type("3x Lightning Bolt");

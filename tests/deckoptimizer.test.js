@@ -228,7 +228,9 @@ async function run(opts, label) {
   // ---- the rest of the app (29–32)
   await p.click('#bMode [data-b="roles"]'); await p.waitForSelector(".baltable");
   ok(await p.$$eval(".baltable .balrow", a => a.length) === 11 && await p.$$eval("[data-fill]", a => a.length) >= 3 && !(await p.$("#op")), `${label}: the role table is still there, with its Find buttons`);
-  await p.click('#dTabs [data-t="upgrade"]'); await p.waitForSelector("#uMode"); await p.waitForTimeout(500);
+  await p.click('#dTabs [data-t="upgrade"]'); await p.waitForSelector("#uMode");
+  // the Upgrade tab has finished looking at the deck (a condition, not a fixed time: its lookups can wait behind a background price lookup)
+  await p.waitForFunction(() => { const t = (document.querySelector("#dPane") || {}).textContent || ""; return t.trim().length > 40 && !/Looking at your deck/.test(t); }, null, { timeout: 15000 }).catch(() => {});
   ok(await p.$eval('#uMode [data-u="swaps"]', e => e.getAttribute("aria-pressed") === "true") && !(await p.$("#bMode")) && !(await p.$("#op")) && (await txt("#dPane")).length > 40, `${label}: the Upgrade tab still opens on its swap suggestions (31)`);
   await p.click('#uMode [data-u="analyze"]'); await p.waitForSelector("#anSum");
   ok(/In your deck12\/50/.test((await txt("#anSum")).replace(/\s/g, "").replace("Inyourdeck", "In your deck")), `${label}: the Top 50 analyzer still works (30) (${(await txt("#anSum")).slice(0, 40)})`);

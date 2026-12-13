@@ -6,6 +6,9 @@ const { spawn, spawnSync } = require("child_process"), fs = require("fs"), path 
 const quick = process.argv.includes("--quick"), serial = process.argv.includes("--serial"), only = process.argv.slice(2).filter(a => !a.startsWith("--"));
 require("./build.js");
 const SLOW = ["gridtest.test.js", "phototest.test.js"], LIMIT = 600000, WORKERS = 2;
+// No test reaches the internet: the browsers the tests start are pointed at a proxy that isn't there (only this computer is let
+// through), so any request a test doesn't answer itself (a route) fails here instead of going to Scryfall or anywhere else.
+const DEAD = "http://127.0.0.1:9", ENV = Object.assign({}, process.env, { HTTPS_PROXY: DEAD, https_proxy: DEAD, HTTP_PROXY: DEAD, http_proxy: DEAD, NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost" });
 const files = [...fs.readdirSync(path.join(__dirname, "unit")).filter(f => f.endsWith(".test.js")).map(f => path.join("unit", f)),
   ...fs.readdirSync(__dirname).filter(f => f.endsWith(".test.js") && !(quick && SLOW.includes(f)))].filter(f => !only.length || only.some(o => f.includes(o)));
 let pass = 0, fail = 0; const bad = [];
@@ -23,7 +26,7 @@ function summary() {
 }
 if (serial) {
   for (const f of files) {
-    const r = spawnSync(process.execPath, [path.join(__dirname, f)], { cwd: path.dirname(path.join(__dirname, f)), encoding: "utf8", timeout: LIMIT });
+    const r = spawnSync(process.execPath, [path.join(__dirname, f)], { cwd: path.dirname(path.join(__dirname, f)), encoding: "utf8", timeout: LIMIT, env: ENV });
     report(f, (r.stdout || "") + (r.stderr || ""), r.status, r.signal, !!(r.error && r.error.code === "ETIMEDOUT"));
   }
   summary();
@@ -37,7 +40,7 @@ if (serial) {
   const reap = async () => { const t = Date.now(); while ([...groups].some(alive) && Date.now() - t < 3000) await new Promise(r => setTimeout(r, 100)); for (const g of groups) if (alive(g)) signal(g, "SIGKILL"); };
   const show = () => { while (shown < files.length && results[shown]) { const r = results[shown++]; report(r.f, r.out, r.status, r.signal, r.timedOut); } };
   const run = i => new Promise(done => {
-    const f = files[i], full = path.join(__dirname, f), c = spawn(process.execPath, [full], { cwd: path.dirname(full), detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const f = files[i], full = path.join(__dirname, f), c = spawn(process.execPath, [full], { cwd: path.dirname(full), detached: true, stdio: ["ignore", "pipe", "pipe"], env: ENV });
     let so = "", se = "", timedOut = false, ended = false; running.add(c);
     c.stdout.setEncoding("utf8"); c.stderr.setEncoding("utf8"); c.stdout.on("data", d => so += d); c.stderr.on("data", d => se += d);
     const limit = setTimeout(() => { timedOut = true; stop(c); }, LIMIT);

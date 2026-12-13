@@ -56,12 +56,15 @@ const ok = (c, m) => { console.log(c ? "ok  " : "FAIL", m); if (!c) process.exit
   T.needVerify(["syn-missing", "syn-incomplete"]); await idle(); T.needVerify(["syn-missing", "syn-incomplete"]); await idle();
   ok(posts.length === 1 && T.physicalStatus({ id: "syn-missing" }) === "unverified" && T.physicalStatus({ id: "syn-incomplete" }) === "unverified",
     "a printing not found, or one whose record lacks digital/games, stays not yet verified and isn't asked again");
-  // 4. a failed request: those printings stay not-yet-verified, and are asked again 30 seconds later
+  // 4. a failed request: those printings stay not-yet-verified; asked again only when a screen next needs them, once 30 seconds have
+  //    passed (no timer keeps retrying on its own, so a long outage doesn't keep sending requests)
   posts.length = 0; asked.length = 0; failPosts = 1; later.length = 0; records.set("syn-f1", { id: "syn-f1", digital: false, games: ["paper"] });
   T.needVerify(["syn-f1"]); await idle();
-  ok(posts.length === 1 && T.physicalStatus({ id: "syn-f1" }) === "unverified" && later.length === 1, "a failed check: still not verified, and one retry is set for 30 seconds later");
-  later.splice(0).forEach(f => f()); await idle();
-  ok(posts.length === 2 && T.physicalStatus({ id: "syn-f1" }) === "paper", "30 seconds later it's asked again and verified");
+  ok(posts.length === 1 && T.physicalStatus({ id: "syn-f1" }) === "unverified" && later.length === 0, "a failed check: still not verified, and no retry timer is set");
+  T.needVerify(["syn-f1"]); await idle();
+  ok(posts.length === 1, "asked for again within 30 seconds: not sent again yet");
+  T.VERIFY.state.get("syn-f1").failedAt -= 30000; T.needVerify(["syn-f1"]); await idle();
+  ok(posts.length === 2 && T.physicalStatus({ id: "syn-f1" }) === "paper", "asked for again 30 seconds later: checked, and verified");
   // 5. offline: nothing is sent; back online, it carries on
   posts.length = 0; online = false; records.set("syn-o1", { id: "syn-o1", digital: false, games: ["paper"] });
   T.needVerify(["syn-o1"]); await wait(30);

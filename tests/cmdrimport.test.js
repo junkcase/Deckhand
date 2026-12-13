@@ -13,7 +13,7 @@ async function run(opts) {
   await p.route("https://cards.scryfall.io/**", r => r.fulfill({ status: 200, contentType: "image/png", body: PNG }));
   await p.route("https://api.scryfall.com/**", r => { const u = r.request().url(), H = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "*" };
     if (r.request().method() === "OPTIONS") return r.fulfill({ status: 204, headers: H });
-    if (u.includes("/cards/search")) { searches.push(decodeURIComponent(u)); return r.fulfill({ status: 200, contentType: "application/json", headers: H, body: JSON.stringify({ object: "list", data: [KNOWN["atraxa, praetors' voice"], KNOWN["krenko, mob boss"]], has_more: false }) }); }
+    if (u.includes("/cards/search")) { if (!/game:paper/.test(decodeURIComponent(u))) searches.push(decodeURIComponent(u)); /* background price lookups (game:paper) are not typing searches */ return r.fulfill({ status: 200, contentType: "application/json", headers: H, body: JSON.stringify({ object: "list", data: [KNOWN["atraxa, praetors' voice"], KNOWN["krenko, mob boss"]], has_more: false }) }); }
     if (u.includes("/cards/collection")) { const ids = JSON.parse(r.request().postData()).identifiers; return r.fulfill({ status: 200, contentType: "application/json", headers: H, body: JSON.stringify({ data: ids.map(i => KNOWN[(i.name || "").toLowerCase()]).filter(Boolean), not_found: [] }) }); }
     r.fulfill({ status: 404, headers: H, body: "{}" }); });
   await p.goto("http://127.0.0.1:8803/app_real.html"); await p.waitForTimeout(500);
@@ -46,7 +46,9 @@ async function run(opts) {
   for (const ch of "kre") { await p.keyboard.type(ch); await p.waitForTimeout(1000); }      // pause after each letter, long enough for results to arrive
   R.typing = await p.evaluate(() => { const q = document.querySelector("#cpQ"); return { same: !!q.__mine, focused: document.activeElement === q, value: q.value, tiles: document.querySelectorAll("#cpRes [data-ci]").length }; });
   R.searched = searches.length - n0;
-  await p.keyboard.type("nko"); await p.keyboard.press("Enter"); await p.waitForTimeout(400); R.enter = searches.slice(-1)[0] || "";
+  await p.keyboard.type("nko"); await p.keyboard.press("Enter");
+  // the Enter search is sent (polled for up to 3 s, not a fixed 400 ms: it can wait for the request slot a background price lookup holds)
+  for (let i = 0; i < 30 && !/name:"krenko"/.test(searches.slice(-1)[0] || ""); i++) await p.waitForTimeout(100); R.enter = searches.slice(-1)[0] || "";
   await p.click('#cpDeck [data-dk="k|0"]'); await p.waitForTimeout(200); R.picked = await deck("t");
   // 4. import a file: a Commander list with no commander marked, everything found → straight to the deck, with a message
   const imp = async (name, text) => { await p.evaluate(([name, text]) => csvImport({ name, text: async () => text }, { kind: "deck", id: "__new" }), [name, text]); await p.waitForSelector("#impGo"); await p.click("#impGo");

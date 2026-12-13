@@ -121,7 +121,10 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     { const g = gates(); const { p, errs, M, context } = await open({}, { holdC: g.d.holdC });     // the bracket data is released after Enter
       await p.click('#dTabs [data-t="upgrade"]'); await waitChecking(p);
       await typeIn(p, "#uCapC", "5"); await p.keyboard.press("Enter"); await p.waitForTimeout(500); await drawCount(p);
-      g.goC(); await answered(M, "combos"); const f1 = await where(p), n1 = await draws(p);
+      g.goC(); await answered(M, "combos");
+      // the bracket data is in (a condition, not a fixed time: its lookups can wait behind a background price lookup), so the update is waiting
+      await p.waitForFunction(() => BRK.lists && CMB.data, null, { timeout: 15000 }).catch(() => {});
+      const f1 = await where(p), n1 = await draws(p);
       ok(f1 === "#uCapC" && n1 === 0 && (await saved(p)).cap === 5, `the bracket data arrives after $5 was entered with Enter: focus is still in the box and the tab waits (${f1}, ${n1} redraws)`);
       await p.keyboard.press("Tab"); await p.waitForTimeout(500); await settled(p); await p.waitForTimeout(200); const f2 = await where(p);
       ok((await draws(p)) >= 1 && !/Checking each/.test(await p.evaluate(() => $("#uImpact").textContent)) && f2 === "swap0", `Tab: the waiting update is drawn and focus is on the first suggestion's first control (${f2})`);

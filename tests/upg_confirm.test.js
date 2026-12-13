@@ -80,6 +80,10 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   const watch = p => p.evaluate(() => { window.__redraws = 0; window.__toasts = [];
     new MutationObserver(ms => { if (ms.some(m => m.target.id === "dPane")) __redraws++; for (const m of ms) if (m.target.id === "toastRoot" && m.target.textContent) __toasts.push(m.target.textContent); }).observe(document.body, { childList: true, subtree: true }); });
   const redraws = p => p.evaluate(() => __redraws), toasts = p => p.evaluate(() => __toasts.slice());
+  // the bracket data has been drawn: a redraw, and the row no longer says its bracket impact isn't checked (a condition, not a
+  // fixed time: the bracket lookups can wait behind a background price lookup)
+  const bracketDrawn = (p, add) => p.waitForFunction(add => { const s = [...document.querySelectorAll(".swap")].find(s => s.querySelectorAll(".sc b")[1].textContent === add);
+    return window.__redraws >= 1 && s && !/Bracket impact not checked yet/.test(s.textContent); }, add, { timeout: 15000 }).catch(() => {});
   const openConfirm = async (p, add) => { const r = await rowOf(p, add); await p.click(`[data-srep="${r.i}"]`); await p.waitForTimeout(150); return r; };
   const ASK = (cut, add) => `Take out ${cut} and put in ${add}?`;
   const START = { "Arcane Signet": 1, "Thran Dynamo": 0, "Dour Port-Mage": 1, "Cyclonic Rift": 0 };
@@ -108,7 +112,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
       await p.click('#dTabs [data-t="upgrade"]'); await p.waitForFunction(() => document.querySelector(".swap") && /Checking each/.test((document.querySelector("#uImpact") || {}).textContent || ""), null, { timeout: 20000 });
       await watch(p); const r0 = await openConfirm(p, "Cyclonic Rift");
       ok(/Bracket impact not checked yet/.test(r0.text), "before the bracket data arrives, Dour Port-Mage → Cyclonic Rift says its bracket impact isn't checked yet");
-      await answered(M, "combos"); const c1 = await confs(p), r1 = await rowOf(p, "Cyclonic Rift");
+      await answered(M, "combos"); await bracketDrawn(p, "Cyclonic Rift"); const c1 = await confs(p), r1 = await rowOf(p, "Cyclonic Rift");
       ok((await redraws(p)) >= 1 && c1.length === 1 && c1[0].swap === "Dour Port-Mage → Cyclonic Rift" && c1[0].text.startsWith(ASK("Dour Port-Mage", "Cyclonic Rift")), `the bracket data arrived and the tab was drawn again: the confirmation is still open, once, for the same cards (${JSON.stringify(c1)})`);
       ok(!/Bracket impact not checked yet/.test(r1.text) && /Bracket .*Cyclonic Rift \(Game Changer\)/.test(r1.text), "the row now shows the bracket impact that arrived (Cyclonic Rift, a Game Changer)");
       ok(!(await deckNow(p)).replaced.length, "nothing was replaced because the bracket data arrived");
@@ -191,7 +195,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
       await watch(p); const r0 = await openConfirm(p, "Cyclonic Rift");
       const mv = i => p.evaluate(i => { const b = document.querySelector("#sm-" + i); return b ? b.textContent : null; }, i);
       ok(/Your copy is in Spare deck/.test(r0.text) && (await mv(r0.i)) === "Replace and move my copy from Spare deck", "Dour Port-Mage → Cyclonic Rift: your copy is in Spare deck, and the confirmation offers “Replace and move my copy from Spare deck”");
-      await answered(M, "combos"); const c1 = await confs(p), r1 = await rowOf(p, "Cyclonic Rift"), m1 = await moveNow();
+      await answered(M, "combos"); await bracketDrawn(p, "Cyclonic Rift"); const c1 = await confs(p), r1 = await rowOf(p, "Cyclonic Rift"), m1 = await moveNow();
       ok((await redraws(p)) >= 1 && c1.length === 1 && c1[0].swap === "Dour Port-Mage → Cyclonic Rift" && c1[0].text.startsWith(ASK("Dour Port-Mage", "Cyclonic Rift") + " Your copy is in Spare deck.") && (await mv(r1.i)) === "Replace and move my copy from Spare deck",
         `the bracket data arrived and the tab was drawn again: the same confirmation is open, once, still offering the move (${JSON.stringify(c1)})`);
       ok(!m1.replaced.length && m1.spare === 1 && m1.here === 0 && m1.out === 1, "nothing was replaced or moved because the bracket data arrived");

@@ -46,7 +46,9 @@ const newest = n => ALL.filter(c => c.name === n)[0];
   await p.click("#sheetClose"); await p.waitForTimeout(200);
   // the switch
   await p.evaluate(() => { S.settings.openAfterAdd = false; go("decks", "d"); }); await p.waitForTimeout(200);
-  await p.click("#dAdd"); await p.keyboard.type("For"); await p.waitForTimeout(400); await p.keyboard.press("Enter"); await p.waitForTimeout(700);
+  await p.click("#dAdd"); await p.keyboard.type("For"); await p.waitForTimeout(400); await p.keyboard.press("Enter");
+  // the card is added (a condition, not a fixed time: the lookup can wait for the request slot a background price lookup holds), then a moment for any sheet to open
+  await p.waitForFunction(() => Object.values(S.decks.d.cards).some(c => c.name === "Forest"), null, { timeout: 5000 }).catch(() => {}); await p.waitForTimeout(400);
   ok(!(await p.$("#sheetBody")) && /Forest/.test(await dc()), "with the Deck options switch off, adding doesn't open anything");
   await b.close(); srv.kill();
 })();

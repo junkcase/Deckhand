@@ -863,6 +863,9 @@ function pickCheapest(prints, oid) {
   return { state: "none", nonfoil: null, foil: null, ties: [] };
 }
 const PRICE_SRC = "TCGplayer market via Scryfall";
+// The day (today() units) these price rules took effect in the released app. Fixed: set to the release day when this is released,
+// never computed while running, never moved afterwards. Values saved before it (deck value history, Upgrade snapshots) used the earlier rules.
+const PRICE_RULES_DAY = 20799;          // 2026-12-12: placeholder until release day is set
 const PR = (v, status, how, finish, from, why = null) => ({ v, status, why, how, finish, from: from ? { id: from.id, set: from.set, num: from.num, lang: from.lang } : null, src: PRICE_SRC });
 // ctx (all optional): cheapest(card) → the cheapest-printing answer (default: the shared service, which looks it up if needed);
 // english(set, num) → the English printing with that set and number (default: a stored English price, priceFrom "en");
@@ -925,8 +928,12 @@ function priceChanged() { if (priceChangeT || !priceListeners.size) return; pric
    queue, so anything you're waiting on goes first. Answers are kept in memory for this visit. */
 const PRICESVC = new Map();        // lower-case name → { state: "pending" | "ok" | "none" | "failed", nonfoil, foil, ties, at }
 const svcWant = new Map();         // names asked for and not yet sent: lower-case name → { name, oid }
-let svcFlushT = null, svcBusy = null;
+let svcFlushT = null, svcBusy = null, svcFirstAt = 0;
+const SVC_QUIET = 1000, SVC_QUIET_MAX = 3000;
 const svcFront = n => String(n).split(" // ")[0].toLowerCase();
+// Background lookups let other queued work go first: before each request, wait until nothing else has joined the queue
+// (other jobs then wait behind at most the one background request already sent; the pacing itself is unchanged)
+async function bgYield() { for (let i = 0; i < 100; i++) { const q = queue; await q; await sleep(0); if (queue === q) return; } }
 function cheapestAnswer(card) {
   const k = String(card.name).toLowerCase(), s = PRICESVC.get(k);
   if (s && !(s.state === "failed" && Date.now() - s.at > 30000)) return s;
@@ -936,13 +943,17 @@ function wantCheapest(cards) {
   for (const c of cards) { const k = String(c.name).toLowerCase(), s = PRICESVC.get(k);
     if (s && !(s.state === "failed" && Date.now() - s.at > 30000)) continue;
     PRICESVC.set(k, { state: "pending" }); svcWant.set(k, { name: c.name, oid: cardOid(c) }); }
-  if (svcWant.size && !svcFlushT) svcFlushT = setTimeout(() => { svcFlushT = null; svcRun(); }, 0);
+  if (!svcWant.size || svcBusy) return;                                      // a running lookup picks new names up itself
+  // start once the screen has been quiet for a second (at most 3 s after the first name): what you're doing goes first,
+  // and names asked for close together are looked up together
+  const now = Date.now(); if (!svcFlushT) svcFirstAt = now;
+  clearTimeout(svcFlushT); svcFlushT = setTimeout(() => { svcFlushT = null; svcRun(); }, Math.max(0, Math.min(SVC_QUIET, svcFirstAt + SVC_QUIET_MAX - now)));
 }
 // every page of one search, in the background queue; "no cards found" is an empty answer, not an error
 async function svcSearchAll(q, params) {
   const rows = []; let url = `/cards/search?q=${encodeURIComponent(q)}&${params}`;
   while (url) {
-    let r; try { r = await sf(url, null, { queue: true }); } catch (e) { if (e.status === 404) break; throw e; }
+    let r; await bgYield(); try { r = await sf(url, null, { queue: true }); } catch (e) { if (e.status === 404) break; throw e; }
     for (const c of r.data || []) { noteMeta(c); rows.push(c); }
     url = r.has_more && r.next_page ? r.next_page : null;
   }
@@ -983,7 +994,10 @@ function svcRun() {
    (refreshPrices) fetches the same records, so this waits while one runs and skips whatever it already learned. */
 const VERIFY = { q: new Set(), state: new Map(), busy: false, paused: false };
 function needVerify(ids) {
-  for (const id of ids) if (id && !PRINTMETA.has(id) && !VERIFY.state.has(id)) { VERIFY.state.set(id, "queued"); VERIFY.q.add(id); }
+  const now = Date.now();
+  for (const id of ids) { if (!id || PRINTMETA.has(id)) continue; const s = VERIFY.state.get(id);
+    if (s && !(s.failedAt && now - s.failedAt >= 30000)) continue;          // a failed check is asked again once 30 seconds have passed
+    VERIFY.state.set(id, "queued"); VERIFY.q.add(id); }
   verifyKick();
 }
 async function verifyKick() {
@@ -992,14 +1006,14 @@ async function verifyKick() {
   VERIFY.busy = true;
   try {
     while (VERIFY.q.size && !VERIFY.paused) {
+      await bgYield(); if (VERIFY.paused) break;
       const batch = [];
       for (const id of VERIFY.q) { VERIFY.q.delete(id); if (PRINTMETA.has(id)) { VERIFY.state.delete(id); continue; } VERIFY.state.set(id, "in-flight"); batch.push(id); if (batch.length === 75) break; }
       if (!batch.length) continue;
       let r;
       try { r = await sf("/cards/collection", { identifiers: batch.map(id => ({ id })) }); }
-      catch (e) {                                                                   // try these again in 30 seconds
+      catch (e) {                                   // asked again when a screen next needs them, 30 seconds on (no timer keeps retrying)
         const at = Date.now(); for (const id of batch) VERIFY.state.set(id, { failedAt: at });
-        setTimeout(() => { const again = batch.filter(id => { const s = VERIFY.state.get(id); return s && s.failedAt === at; }); again.forEach(id => VERIFY.state.delete(id)); needVerify(again); }, 30000);
         continue;
       }
       for (const c of r.data || []) noteMeta(c);
@@ -1506,9 +1520,6 @@ async function refreshPrices(quiet) {
     const keepE = ["finish", "qty", "binder", "added"];
     for (const k in S.coll) { const e = S.coll[k], s = map[e.id]; if (s) { const keep = {}; keepE.forEach(f => keep[f] = e[f]); Object.assign(e, s, keep); } }
     for (const d of Object.values(S.decks)) for (const k in d.cards) { const c = d.cards[k], s = map[c.id]; if (s) { const keep = { qty: c.qty, side: c.side }; Object.assign(c, s, keep); } }
-    // each deck's value once a day (kept with the deck, so it syncs); history starts the first day this runs
-    for (const d of Object.values(S.decks)) { if (!Object.keys(d.cards).length) continue; const v = Math.round(deckStats(d).value * 100) / 100, day = today();
-      const h = d.vh = Array.isArray(d.vh) ? d.vh : [], last = h[h.length - 1]; if (last && last[0] === day) last[1] = v; else h.push([day, v]); if (h.length > 365) h.splice(0, h.length - 365); }
     for (const x of S.trade.get) if (map[x.card.id]) x.card = map[x.card.id];
     for (const x of Object.values(S.spec || {})) { const c = map[x.card.id]; if (!c) continue; x.card = c; specRecord(x); }
     refreshMsg = "Filling in missing prices…"; updRefreshBtn();
@@ -1527,6 +1538,7 @@ async function refreshPrices(quiet) {
     if (last && last.d === d) last.v = v; else S.hist.push({ d, v });
     if (S.hist.length > 365) S.hist.splice(0, S.hist.length - 365);
     S.meta.pricedAt = Date.now(); save();
+    recordDeckHistory().catch(() => {});          // each deck's value for today, once its prices are all in (runs on in the background)
     toast(hits ? `Prices updated · ${hits} price alert${hits > 1 ? "s" : ""}` : "Prices updated");
   } catch (e) { if (!quiet) toast("Couldn't update prices: " + e.message); }
   finally { refreshing = false; VERIFY.paused = false; verifyKick(); if (tab === "coll") whenNotTyping(() => { if (tab === "coll") render(); else updRefreshBtn(); }); else updRefreshBtn(); }
@@ -1593,7 +1605,8 @@ function go(t, extra) {
 }
 // the Deckhand banner, at the size the screen needs
 const heroImg = () => `<img class="hero" src="images/welcome-800.jpg" srcset="images/welcome-800.jpg 800w, images/welcome-1600.jpg 1600w" sizes="(min-width: 900px) 860px, 100vw" width="1672" height="941" alt="Deckhand">`;
-function setHead(title, sub = "") { $("#viewTitle").textContent = title; $("#viewSub").textContent = sub; }
+let dvHead = null;                     // a screen header that shows a deck value: { id, f(value) → subtitle } (deckValue section)
+function setHead(title, sub = "") { dvHead = null; $("#viewTitle").textContent = title; $("#viewSub").textContent = sub; }
 /* Typing must never be cut off: on a phone, redrawing the screen replaces the box you're typing in and the keyboard
    closes. Background updates (a sync, card details arriving, prices) wait until you leave the box; any redraw that
    still happens puts the text, cursor and focus back. */
@@ -6212,6 +6225,92 @@ function deckOwnership(d) {
   }
   return { required, owned, missing: required - owned, pct: required ? Math.floor(owned / required * 100) : null, rows };
 }
+/* ---- A deck's value ----
+   Each copy the deck needs is valued once. Copies you own (as many as the collection can supply, the same count as
+   deckOwnership) at their own printing and finish (resolvePrice "owned"): the deck's own printing first, then the cheapest.
+   The rest at what you'd pay for them: the cheapest paper printing (resolvePrice "replace"). Main deck and sideboard are
+   counted apart and together. Missing prices are never counted as $0: they're counted as pending, failed or unknown. */
+const COPIES = { built: -1, map: null };            // owned collection entries by card name (wishlist left out), with IDX
+function ownedCopies() {
+  cardIndex(); if (COPIES.built === IDX.v && COPIES.map) return COPIES.map;
+  const m = new Map(); for (const k in S.coll) { const e = S.coll[k]; if (isWish(e.binder) || !(e.qty > 0)) continue; let a = m.get(e.name); if (!a) m.set(e.name, a = []); a.push(e); }
+  COPIES.map = m; COPIES.built = IDX.v; return m;
+}
+const dvRound = v => Math.round(v * 100) / 100;
+const dvCounts = () => ({ exact: 0, estimate: 0, english: 0, cheapest: 0, foilRepl: 0, unknown: 0, failed: 0, pending: 0 });
+function dvCount(n, r) {
+  if (r.status === "pending") n.pending++; else if (r.status === "unknown") n[r.why === "lookup-failed" ? "failed" : "unknown"]++;
+  else { n[r.status]++; if (r.how === "english") n.english++; if (r.how === "cheapest-nonfoil") n.cheapest++; if (r.how === "foil-replacement") n.foilRepl++; }
+}
+// ctx: as resolvePrice's. Without ctx.printMeta, owned printings not checked yet are queued for checking.
+function deckValue(d, ctx = {}) {
+  const share = shareCopies(), copies = ownedCopies(), need = new Map(), check = [];
+  for (const c of Object.values(d.cards)) { let n = need.get(c.name); if (!n) need.set(c.name, n = { main: 0, side: 0, ids: new Set(), card: c }); n[c.side ? "side" : "main"] += c.qty; n.ids.add(c.id); }
+  const sec = () => ({ owned: 0, ownedN: 0, cost: 0, missingN: 0, total: 0, priced: 0, n: dvCounts(), units: [] });
+  const out = { main: sec(), side: sec() };
+  for (const [name, n] of need) {
+    const es = copies.get(name) || [], own = es.reduce((a, e) => a + e.qty, 0), avail = share ? own : allocFor(name, d.id).free;
+    const have = Math.min(n.main + n.side, avail), haveMain = Math.min(n.main, have), take = [];
+    if (have) {
+      const valued = es.map(e => ({ e, r: resolvePrice(e, e.finish || "nonfoil", "owned", ctx) })), rank = x => x.r.v == null ? Infinity : x.r.v;
+      valued.sort((a, b) => (n.ids.has(b.e.id) - n.ids.has(a.e.id)) || (rank(a) - rank(b)) || (a.e.id < b.e.id ? -1 : a.e.id > b.e.id ? 1 : 0));
+      for (const x of valued) for (let i = 0; i < x.e.qty && take.length < have; i++) take.push(x);
+    }
+    const rep = have < n.main + n.side ? resolvePrice(n.card, "nonfoil", "replace", ctx) : null;
+    const put = (s, units, missing) => {
+      for (const u of units) { s.ownedN++; dvCount(s.n, u.r); if (u.r.v != null) { s.owned += u.r.v; s.priced++; } s.units.push({ name, kind: "owned", entry: u.e, r: u.r });
+        if (u.r.how === "unverified-printing" && !check.includes(u.e.id)) check.push(u.e.id); }
+      for (let i = 0; i < missing; i++) { s.missingN++; dvCount(s.n, rep); if (rep.v != null) { s.cost += rep.v; s.priced++; } s.units.push({ name, kind: "missing", r: rep }); }
+    };
+    put(out.main, take.slice(0, haveMain), n.main - haveMain);
+    put(out.side, take.slice(haveMain, have), n.side - (have - haveMain));
+  }
+  for (const s of [out.main, out.side]) { s.owned = dvRound(s.owned); s.cost = dvRound(s.cost); s.total = dvRound(s.owned + s.cost); }
+  out.combined = { owned: dvRound(out.main.owned + out.side.owned), cost: dvRound(out.main.cost + out.side.cost), total: dvRound(out.main.total + out.side.total), priced: out.main.priced + out.side.priced };
+  out.n = dvCounts(); for (const k in out.n) out.n[k] = out.main.n[k] + out.side.n[k];
+  out.cards = out.main.ownedN + out.main.missingN + out.side.ownedN + out.side.missingN;
+  out.status = out.n.pending || out.n.failed ? "incomplete" : out.n.unknown ? "partial" : "complete";
+  // deck value history: written only when nothing is pending and no lookup failed (the [day, value] record is unchanged)
+  out.history = out.status === "incomplete" ? { record: false, why: out.n.pending ? `${out.n.pending} price(s) pending` : `${out.n.failed} lookup(s) failed` } : { record: true, value: out.combined.total };
+  if (check.length && !ctx.printMeta) needVerify(check);
+  return out;
+}
+// How a deck's value reads: the amount, and what isn't in it yet. Never "$0.00" for prices that haven't arrived.
+function deckValueText(v) {
+  if (!v.cards) return money(0);
+  if (!v.combined.priced) return v.n.pending ? "pricing…" : "no prices";
+  const gaps = [v.n.pending && `${v.n.pending} pending`, v.n.failed && `${v.n.failed} couldn't be looked up`, v.n.unknown && `${v.n.unknown} without a price`].filter(Boolean);
+  return money(v.combined.total) + (gaps.length ? ` (${gaps.join(", ")})` : "");
+}
+// what the value is made of, one line: "66 exact · 34 estimated (cheapest printing)"
+function deckValueBasis(v) {
+  const n = v.n, est = n.estimate, why = [n.cheapest && "cheapest printing for cards you don't own", n.foilRepl && "foil where no regular price", n.english && "English printing", est - n.cheapest - n.foilRepl - n.english > 0 && "other printing or finish, or printing not checked yet"].filter(Boolean);
+  return [n.exact && `${n.exact} exact`, est && `${est} estimated${why.length ? " (" + why.join("; ") + ")" : ""}`, n.pending && `${n.pending} pending`, n.failed && `${n.failed} couldn't be looked up`, n.unknown && `${n.unknown} without a price`].filter(Boolean).join(" · ");
+}
+// A value on screen that updates itself when prices arrive: <span data-dval="deck id">. `part`: "text" (default) or "basis".
+const dvSpan = (d, v, part = "text") => `<span data-dval="${esc(d.id)}" data-dvpart="${part}">${esc(part === "basis" ? deckValueBasis(v) : deckValueText(v))}</span>`;
+function dvRefresh() {
+  const memo = new Map(), val = id => { if (!memo.has(id)) memo.set(id, S.decks[id] ? deckValue(S.decks[id]) : null); return memo.get(id); };
+  document.querySelectorAll("[data-dval]").forEach(el => { const v = val(el.dataset.dval); if (v) el.textContent = el.dataset.dvpart === "basis" ? deckValueBasis(v) : deckValueText(v); });
+  if (dvHead && S.decks[dvHead.id]) { const v = val(dvHead.id), sub = $("#viewSub"); if (v && sub) sub.textContent = dvHead.f(v); }
+}
+priceListeners.add(dvRefresh);
+// wait until the cheapest-printing lookup has nothing left to do
+async function svcIdle() { while (svcFlushT || svcBusy || svcWant.size) await (svcBusy || new Promise(r => setTimeout(r, 5))); }
+// After a price update: each deck's value once a day (kept with the deck, so it syncs). A deck whose value still has prices
+// pending or a failed lookup isn't recorded that day (rather than a number that's too low); the next update tries again.
+async function recordDeckHistory() {
+  const decks = () => Object.values(S.decks).filter(d => Object.keys(d.cards).length);
+  for (let i = 0; i < 5 && decks().some(d => deckValue(d).n.pending); i++) await svcIdle();
+  const day = today(), skipped = []; let wrote = 0;
+  for (const d of decks()) {
+    const v = deckValue(d); if (!v.history.record) { skipped.push(`${d.name}: ${v.history.why}`); continue; }
+    const h = d.vh = Array.isArray(d.vh) ? d.vh : [], last = h[h.length - 1];
+    if (last && last[0] === day) last[1] = v.history.value; else h.push([day, v.history.value]); if (h.length > 365) h.splice(0, h.length - 365); wrote++;
+  }
+  if (wrote) save();
+  return { wrote, skipped };
+}
 // The overview under a deck in the decks list (drawn when it is opened): who leads it, what it is made of, how much of
 // it you own, and which cards are still missing. Reads the deck and the collection; changes nothing.
 const deckOvOpen = new Set();           // which overviews are open, for this visit only
@@ -6243,12 +6342,11 @@ function deckOverviewHTML(d) {
 function deckStats(d) {
   const main = Object.values(d.cards).filter(c => !c.side), side = Object.values(d.cards).filter(c => c.side);
   const n = a => a.reduce((s, c) => s + c.qty, 0);
-  const value = Object.values(d.cards).reduce((s, c) => s + (priceOf(c) || 0) * c.qty, 0);
   const curve = new Array(8).fill(0), colors = {};
   for (const c of main) { if (typeOf(c.type) !== "Land") curve[Math.min(7, Math.floor(c.cmc))] += c.qty; for (const col of c.colors || []) colors[col] = (colors[col] || 0) + c.qty; }
   const missing = deckOwnership(d).missing;
   const target = d.format === "commander" ? 100 : d.format === "casual" ? 0 : 60;
-  return { main, side, mainN: n(main), sideN: n(side), value, curve, colors, missing, target, done: target ? Math.min(1, n(main) / target) : null };
+  return { main, side, mainN: n(main), sideN: n(side), curve, colors, missing, target, done: target ? Math.min(1, n(main) / target) : null };
 }
 function cmdrCI(d) { const s = new Set(); for (const k of d.cmdr) { const c = d.cards[k]; if (c) (c.ci || []).forEach(x => s.add(x)); } return [..."WUBRG"].filter(x => s.has(x)); }
 // Two commanders (CR 702.124): the pairing abilities a commander has, read from its saved rules text and type line. A card can
@@ -6716,8 +6814,8 @@ function drawRecList(d) {
 /* Deck value over time: one point a day, recorded when prices update. It includes cards added or removed, so a jump
    can be a new card as well as a price change. */
 function deckValueHTML(d) {
-  const h = (d.vh || []).filter(x => Array.isArray(x)), cur = deckStats(d).value;
-  if (h.length < 2) return `<div class="box"><span class="label">Deck value</span><p class="small muted" style="margin:4px 0 0">Now ${money(cur)}. The value chart starts once prices have updated on two different days (Deckhand updates them once a day when it's open).</p></div>`;
+  const h = (d.vh || []).filter(x => Array.isArray(x)), cur = deckValue(d);
+  if (h.length < 2) return `<div class="box"><span class="label">Deck value</span><p class="small muted" style="margin:4px 0 0">Now ${dvSpan(d, cur)}. The value chart starts once prices have updated on two different days (Deckhand updates them once a day when it's open).</p></div>`;
   const vals = h.map(x => x[1]), chg = days => { const base = today() - days; let t = null; for (const x of h) { if (x[0] <= base) t = x; else break; } return t ? vals.at(-1) - t[1] : null; };
   return `<div class="box"><div class="kv"><span class="label">Deck value</span><span class="num small ${vals.at(-1) >= vals[0] ? "up" : "down"}">${signed(vals.at(-1) - vals[0])} since ${dayStr(h[0][0])}</span></div>${spark(vals)}
     <div class="row wrap small" style="gap:4px 14px">${[[7, "7 days"], [30, "30 days"]].map(([n, l]) => { const c = chg(n); return c == null ? `<span class="muted">${l}: not enough history yet</span>` : `<span>${l}: <b class="num ${c > 0 ? "up" : c < 0 ? "down" : ""}">${signed(c)}</b></span>`; }).join("")}</div>
@@ -8090,7 +8188,7 @@ async function drawUpgrade(d) {
   el.innerHTML = `
     <details class="box" open><summary class="label">Deck health</summary>
       <div class="stack" style="gap:6px;margin-top:8px">
-        <div class="small">${U.cmd ? `<b>${esc(U.cmd)}</b> ${ciPips(U.ci || [])}` : "No commander chosen"}${U.theme ? ` · theme <b>${esc(U.theme)}</b>` : ""} · ${ds.mainN} cards · value ${money(ds.value)}</div>
+        <div class="small">${U.cmd ? `<b>${esc(U.cmd)}</b> ${ciPips(U.ci || [])}` : "No commander chosen"}${U.theme ? ` · theme <b>${esc(U.theme)}</b>` : ""} · ${ds.mainN} cards · value ${dvSpan(d, deckValue(d))}</div>
         ${U.src === "EDHREC" && U.cmd ? `<div class="small">${H.inData} of ${H.n} nonland cards appear in EDHREC's ${esc(U.cmd)} data${avgSyn != null ? `; their average synergy is ${sgn(avgSyn)}` : ""}${H.incl.length ? `, and they're in ${pct0(H.incl.reduce((a, b) => a + b, 0) / H.incl.length)} of ${esc(U.cmd)} decks on average` : ""}.</div>
           <div class="small muted">Synergy is EDHREC's measure of how much more often a card is played with this commander than in decks of the same colors generally. These are facts about this deck, not a power rating. EDHREC data from ${(U.decks || 0).toLocaleString()} decks, saved ${esc(dayLabel(U.at))}.</div>`
           : `<div class="small gold">${U.cmd ? "EDHREC's statistics couldn't be loaded, so upgrades are judged on card roles, cost and overall popularity only." : "Choose a commander to get suggestions based on what works with it."}</div>`}
@@ -8269,8 +8367,14 @@ function undoUpgrade(d, id) {
   h.undone = true; d.updated = Date.now(); save(); toast("Undone: " + h.text);
 }
 function upgSnapshot(d, U, A) {
-  const H = A.health; return { at: Date.now(), n: Object.assign({}, A.gaps.n), avg: A.gaps.avg, curve: deckStats(d).curve.slice(), value: deckStats(d).value,
+  const H = A.health; return { at: Date.now(), n: Object.assign({}, A.gaps.n), avg: A.gaps.avg, curve: deckStats(d).curve.slice(), value: (v => v.status === "incomplete" ? null : v.combined.total)(deckValue(d)),
     syn: H.syn.length ? H.syn.reduce((a, b) => a + b, 0) / H.syn.length : null, inData: H.inData, cards: H.n, weak: A.weak.slice() };
+}
+// the Upgrade report's value comparison: never compares values worked out under two different price rules
+function upgValueLine(d, b) {
+  const now = dvSpan(d, deckValue(d));
+  if (!(b.at >= PRICE_RULES_DAY * 864e5)) return `value now ${now} (value comparison unavailable: the starting snapshot used the earlier price rules)`;
+  return priceKnown(b.value) ? `value ${money(b.value)} → ${now}` : `value now ${now} (the starting value wasn't known: prices were still loading)`;
 }
 function upgReport(d, U, A) {
   const b = d.upg.base; if (!b) return "";
@@ -8282,7 +8386,7 @@ function upgReport(d, U, A) {
   const rows = (A.gaps.ranges || []).map(([r]) => r).filter(r => (b.n[r] || 0) !== (now.n[r] || 0) || ["Ramp", "Card draw", "Removal", "Board wipe", "Land"].includes(r));
   return `<div class="small"><b>Since ${esc(dayLabel(b.at))}</b> · ${acc.length} change${acc.length === 1 ? "" : "s"} made, ${rej.length} skipped · ${buyTxt}</div>
     ${rows.length ? `<div class="baltable" style="margin-top:6px"><div class="balrow head small muted"><span>Role</span><span>Before</span><span>Now</span><span></span><span></span></div>${rows.map(r => `<div class="balrow"><span class="bn">${esc(r)}</span><span class="num">${b.n[r] || 0}</span><b class="num">${now.n[r] || 0}</b><span class="small ${(now.n[r] || 0) > (b.n[r] || 0) ? "up" : (now.n[r] || 0) < (b.n[r] || 0) ? "down" : "muted"}">${(now.n[r] || 0) - (b.n[r] || 0) ? ((now.n[r] || 0) - (b.n[r] || 0) > 0 ? "+" : "") + ((now.n[r] || 0) - (b.n[r] || 0)) : ""}</span><span></span></div>`).join("")}</div>` : ""}
-    <div class="small" style="margin-top:6px">Average mana value ${b.avg.toFixed(2)} → ${now.avg.toFixed(2)} · value ${money(b.value)} → ${money(now.value)}${b.syn != null && now.syn != null ? ` · average synergy with ${esc(U.cmd || "")} ${sgn(b.syn)} → ${sgn(now.syn)}` : ""}${b.inData != null && U.cmd ? ` · cards in ${esc(U.cmd)}'s EDHREC data ${b.inData} → ${now.inData}` : ""}</div>
+    <div class="small" style="margin-top:6px">Average mana value ${b.avg.toFixed(2)} → ${now.avg.toFixed(2)} · ${upgValueLine(d, b)}${b.syn != null && now.syn != null ? ` · average synergy with ${esc(U.cmd || "")} ${sgn(b.syn)} → ${sgn(now.syn)}` : ""}${b.inData != null && U.cmd ? ` · cards in ${esc(U.cmd)}'s EDHREC data ${b.inData} → ${now.inData}` : ""}</div>
     <div class="small" style="margin-top:4px">Mana curve (0 to 7+): ${b.curve.join(" ")} → ${now.curve.join(" ")}</div>
     ${b.weak.length ? `<div class="small" style="margin-top:4px">Weak spots at the start: ${b.weak.length}; now: ${now.weak.length}.</div>` : ""}
     ${acc.length ? `<div class="small" style="margin-top:4px"><b>Changes:</b><br>${acc.map(h => esc(h.text) + (!priceKnown(h.price) ? " (price unknown)" : h.price ? ` (${money(h.price)})` : "")).join("<br>")}</div>` : ""}
@@ -8376,7 +8480,7 @@ function renderDecks() {
       const cm = d.format === "commander" ? (d.cmdr || []).map(k => d.cards[k]).filter(c => c && c.img) : [];
       const ow = deckOwnership(d), ovOpen = deckOvOpen.has(d.id);
       return `<div class="deck-wrap"><button class="deck-card" data-d="${esc(d.id)}">${cm.length ? `<span class="dc-cmdr">${cm.map(c => `<img loading="lazy" src="${esc(c.img)}" alt="${esc(c.name)}" title="${esc(c.name)}" onerror="this.remove()">`).join("")}</span>` : ""}<div class="dc-body"><h3>${esc(d.name)}</h3>
-      <div class="small muted num">${FORMATS[d.format] || "Casual"} · ${st.mainN}${st.target ? "/" + st.target : ""} cards · ${money(st.value)}${st.missing ? ` · <span class="down">${st.missing} not owned</span>` : ""}</div>
+      <div class="small muted num">${FORMATS[d.format] || "Casual"} · ${st.mainN}${st.target ? "/" + st.target : ""} cards · ${dvSpan(d, deckValue(d))}${st.missing ? ` · <span class="down">${st.missing} not owned</span>` : ""}</div>
       ${(d.themes || []).length ? `<div class="small" style="margin-top:2px">${d.themes.map(esc).join(" · ")}</div>` : ""}
       ${st.target ? `<div class="meter sm"><div style="width:${Math.round(st.done * 100)}%"></div></div>` : ""}<div class="small muted">Changed ${esc(dayLabel(d.updated))}</div>
       ${ck.checked && !ck.pending ? `<div style="margin-top:4px">${ck.issues.length ? `<span class="chip warn">${ck.issues.length} problem${ck.issues.length > 1 ? "s" : ""}</span>` : `<span class="chip ok">Legal</span>`}</div>` : ""}</div>
@@ -8400,7 +8504,8 @@ function renderDeck(d) { keepTyping(() => renderDeck_(d)); }
 function renderDeck_(d) {
   const st = deckStats(d), max = Math.max(1, ...st.curve), ck = checkDeck(d), cmd = d.format === "commander";
   if (ck.pending || Object.values(d.cards).some(c => !c.roles)) fillDeck(d);
-  setHead(d.name, `${st.mainN} cards · ${money(st.value)}`);
+  const dv = deckValue(d), headSub = v => `${st.mainN} cards · ${deckValueText(v)}`;
+  setHead(d.name, headSub(dv)); dvHead = { id: d.id, f: headSub };
   const row = c => { const k = c.id + "|" + (c.side ? 1 : 0), al = allocFor(c.name, d.id), fl = ck.pending ? null : ck.flags[k];
     const ownChip = al.own === 0 ? `<span class="chip warn">not owned</span>`
       : al.missing ? `<span class="chip warn" title="${esc(al.where.map(w => w.qty + " in " + w.name).join(", "))}">${al.usable} of ${al.need} free${al.other ? " · rest in other decks" : ""}</span>`
@@ -8425,7 +8530,7 @@ function renderDeck_(d) {
     ${choices.map(c => { const k = c.id + "|0"; return `<option value="${esc(k)}" ${d.cmdr[i] === k ? "selected" : ""}>${esc(c.name)}</option>`; }).join("")}</select>`;
   $("#view").innerHTML = `<div class="stack">
     <div class="row"><button class="btn sm ghost" id="back">← All decks</button><span class="grow"></span><button class="btn sm" id="dMenu">Deck options</button></div>
-    <div class="summary"><div><span class="label">Main</span><b class="num">${st.mainN}${st.target ? `<span class="small muted">/${st.target}</span>` : ""}</b></div><div><span class="label">Value</span><b class="num gold">${money(st.value)}</b></div>
+    <div class="summary"><div><span class="label">Main</span><b class="num">${st.mainN}${st.target ? `<span class="small muted">/${st.target}</span>` : ""}</b></div><div title="${esc(deckValueBasis(dv))}"><span class="label">Value</span><b class="num gold">${dvSpan(d, dv)}</b>${dv.side.ownedN + dv.side.missingN ? `<span class="small muted num">main ${money(dv.main.total)} · side ${money(dv.side.total)}</span>` : ""}</div>
       ${st.missing ? `<button class="tile" id="dBuy" title="Buy what's missing"><span class="label">${shareCopies() ? "Not owned" : "Not owned or free"}</span><b class="num down">${st.missing}</b><span class="small" style="color:var(--accent)">Buy what's missing ›</span></button>`
         : `<div><span class="label">${shareCopies() ? "Not owned" : "Not owned or free"}</span><b class="num">0</b></div>`}</div>
     ${st.target ? `<div class="meter" title="${Math.round(st.done * 100)}% complete"><div style="width:${Math.round(st.done * 100)}%"></div></div>` : ""}
@@ -8708,7 +8813,7 @@ function deckProfile(d) {
   const R = BRK.lists && d.format === "commander" ? bracketOf(d, BRK.lists) : null, tc = d.format === "commander" ? twoCardCombos(d) : null;
   if (R && tc && tc.length) R.b = Math.max(R.b, 3);
   const combos = CMB.data ? deckCombos(d, CMB.data) : null;
-  return { d, st, g, o, gf, R, tc, combos, lands: lib.filter(isLandCard).length, names: new Set(st.main.map(c => c.name)) };
+  return { d, st, dv: deckValue(d), g, o, gf, R, tc, combos, lands: lib.filter(isLandCard).length, names: new Set(st.main.map(c => c.name)) };
 }
 function compareSheet(aId, bId) {
   const ids = Object.keys(S.decks); let a = S.decks[aId] ? aId : ids[0], b = S.decks[bId] && bId !== a ? bId : ids.find(x => x !== a);
@@ -8736,7 +8841,7 @@ function compareSheet(aId, bId) {
         ${row("Format", FORMATS[A.d.format] || "Casual", FORMATS[B.d.format] || "Casual")}
         ${row("Cards (main)", A.st.mainN, B.st.mainN, null, null)}
         ${row("Lands", A.lands, B.lands, null, null)}
-        ${row("Value", money(A.st.value), money(B.st.value), A.st.value, B.st.value, true)}
+        ${row("Value", dvSpan(A.d, A.dv), dvSpan(B.d, B.dv), A.dv.status === "complete" ? A.dv.combined.total : null, B.dv.status === "complete" ? B.dv.combined.total : null, true)}
         ${row("Not owned", A.st.missing, B.st.missing, A.st.missing, B.st.missing, true)}
         <tr class="cmph"><td colspan="3">Mana</td></tr>
         <tr><td>Curve (0 → 7+)</td><td>${curveCell(A)}</td><td>${curveCell(B)}</td></tr>
