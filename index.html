@@ -516,6 +516,8 @@ async function idbSetMany(pairs) { const db = await idbOpen(); return new Promis
 async function idbSet(k, v) { const db = await idbOpen(); return new Promise((res, rej) => { const tx = db.transaction("kv", "readwrite"); tx.objectStore("kv").put(v, k); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error || new Error("aborted")); }); }
 const LEAVE_KEY = KEY + ".leave", BASE_KEY = KEY + ".base";      // a note of unsaved changes left on leaving the page; the sync record when there is no database
 let saveT = null, saving = null, saveWarned = false, pendingBase = null, saveFailed = false;      // saveFailed: the last save reached neither store
+// prices worked out for screens are kept until something they depend on changes: a save, new paper/digital facts, or a lookup answer
+let PRICE_EPOCH = 0;
 function save() { staleIndex(); clearTimeout(saveT); saveT = setTimeout(flushSave, 250); if (typeof SYNC !== "undefined") { SYNC.dirty = true; scheduleSync(); syncBadge(); } }
 // ---- more than one tab ----
 // Every tab holds the whole collection in memory and saves the whole of it. So that one tab's save doesn't wipe out what
@@ -833,7 +835,7 @@ function validPrice(x) {
 // remembered here, in memory, for this visit only: from any fresh Scryfall card (slim() notes them) or from verifyPrints().
 const PRINTMETA = new Map();
 const metaComplete = m => !!m && typeof m.digital === "boolean" && Array.isArray(m.games);
-function noteMeta(c) { if (c && c.id && metaComplete(c)) PRINTMETA.set(c.id, { digital: c.digital, games: c.games.slice() }); }
+function noteMeta(c) { if (c && c.id && metaComplete(c)) { const o = PRINTMETA.get(c.id); if (!o || o.digital !== c.digital || o.games.join() !== c.games.join()) { PRINTMETA.set(c.id, { digital: c.digital, games: c.games.slice() }); PRICE_EPOCH++; } } }
 // "paper", "digital" (digital-only, or not sold in paper), or "unverified" (not known yet). Never guessed from the set or the price.
 function physicalStatus(c, meta) {
   const m = metaComplete(c) ? c : (meta ? meta(c.id) : PRINTMETA.get(c.id));
@@ -922,14 +924,32 @@ function replaceOf(s) {
    A copy you own: entryPrice(e) (owned mode; a wishlist entry is a quote). A card shown on its own (search, lists, scans, trades
    you'd get): quotePrice(card, finish). Alerts, price history, the watchlist and movers: exactPrice() — this printing's own
    price in that finish, never another printing's. A printing whose paper/digital status isn't known yet is queued for checking. */
-const askVerify = (c, r) => { if (c && c.id && r.how === "unverified-printing" || c && c.id && r.why === "no-price" && physicalStatus(c) === "unverified") needVerify([c.id]); return r; };
-const ownedPrice = e => askVerify(e, resolvePrice(e, PKEY[e.finish] ? e.finish : "nonfoil", "owned"));
-const quotePrice = (c, finish = "nonfoil") => c ? askVerify(c, resolvePrice(c, PKEY[finish] ? finish : "nonfoil", "quote")) : PR(null, "unknown", "none", null, null, "no-price");
+const VERIFY_SOON = new Set(); let verifySoonQ = false;
+const askVerify = (c, r) => {
+  if (c && c.id && (r.how === "unverified-printing" || r.why === "no-price" && physicalStatus(c) === "unverified")) {
+    VERIFY_SOON.add(c.id); if (!verifySoonQ) { verifySoonQ = true; queueMicrotask(() => { verifySoonQ = false; const ids = [...VERIFY_SOON]; VERIFY_SOON.clear(); needVerify(ids); }); } }
+  return r; };
+// each card's answer is kept per mode and finish until PRICE_EPOCH moves on, so one screen draw works each price out once
+// (kept in a Map that starts afresh when PRICE_EPOCH moves on; a card's answer is also renewed when its prices are replaced or its
+// English-price mark changes, whoever does it. A Map, not a property on the card, so cards keep their shape and nothing is saved.)
+let PRICE_MEMO = new Map(), PRICE_MEMO_EP = -1;
+function memoPrice(c, mode, finish) {
+  if (PRICE_MEMO_EP !== PRICE_EPOCH) { PRICE_MEMO = new Map(); PRICE_MEMO_EP = PRICE_EPOCH; }
+  let m = PRICE_MEMO.get(c);
+  if (!m || m.p !== c.prices || m.pf !== c.priceFrom) PRICE_MEMO.set(c, m = { p: c.prices, pf: c.priceFrom, owned: null, of: null, quote: null });
+  if (mode === "owned") { if (m.of !== finish || !m.owned) { m.of = finish; m.owned = askVerify(c, resolvePrice(c, finish, mode)); } return m.owned; }
+  const q = m.quote || (m.quote = {}); return q[finish] || (q[finish] = askVerify(c, resolvePrice(c, finish, mode)));
+}
+const ownedPrice = e => memoPrice(e, "owned", PKEY[e.finish] ? e.finish : "nonfoil");
+const quotePrice = (c, finish = "nonfoil") => c ? memoPrice(c, "quote", PKEY[finish] ? finish : "nonfoil") : PR(null, "unknown", "none", null, null, "no-price");
 const entryPrice = e => isWish(e.binder) ? quotePrice(e, e.finish) : ownedPrice(e);
 // alerts, price history, the watchlist and movers: this printing's own price in this finish. Never another printing's, another
 // finish's or a borrowed English price, and never a printing known to be digital-only; a printing whose paper status is still
 // being checked counts (digital-only printings don't carry dollar prices, so waiting for the check would only leave these empty).
-const exactPrice = (c, finish = "nonfoil") => { const r = quotePrice(c, finish); return r.status === "exact" || r.how === "unverified-printing" ? r.v : null; };
+const exactPrice = (c, finish = "nonfoil") => {
+  // a copy you own in this finish: its owned price already says whether it's this printing's own (the same answer, worked out once)
+  const r = c && c.qty != null && c.finish === finish && !isWish(c.binder) ? ownedPrice(c) : quotePrice(c, finish);
+  return r.status === "exact" || r.how === "unverified-printing" ? r.v : null; };
 // what a price is based on, in words (tooltips, the value sheet, the CSV "Price basis" column)
 function priceBasis(r) {
   if (r.status === "exact") return "exact";
@@ -953,7 +973,7 @@ function countPrice(n, r) { if (r.status === "unknown" && r.why === "lookup-fail
 // Something about prices changed (a lookup finished): screens that show values can listen. Several changes make one call.
 const priceListeners = new Set();
 let priceChangeT = null;
-function priceChanged() { if (priceChangeT || !priceListeners.size) return; priceChangeT = setTimeout(() => { priceChangeT = null; for (const f of priceListeners) try { f(); } catch (e) {} }, 0); }
+function priceChanged() { PRICE_EPOCH++; if (priceChangeT || !priceListeners.size) return; priceChangeT = setTimeout(() => { priceChangeT = null; for (const f of priceListeners) try { f(); } catch (e) {} }, 0); }
 
 /* ---- The cheapest-printing lookup, shared by every screen ----
    For each card name: every printing Scryfall lists as paper with a dollar price, all pages read, then the choice is made here
@@ -1253,7 +1273,7 @@ function addToColl(card, finish = "nonfoil", qty = 1, binder, noSave, extra = {}
   const cur = S.coll[k];
   if (cur) {
     if (extra.paid != null && qty > 0) cur.paid = cur.paid != null ? (cur.paid * cur.qty + extra.paid * qty) / (cur.qty + qty) : extra.paid;   // average paid per copy
-    cur.qty += qty; cur.prices = s.prices;
+    cur.qty += qty; cur.prices = s.prices; PRICE_EPOCH++;
     if (qty > 0 && !extra.imported) cur.newAt = Date.now();
   }
   else if (qty > 0) { S.coll[k] = Object.assign({}, s, { finish, qty, binder, added: Date.now() }); if (cond) S.coll[k].cond = cond; if (extra.paid != null) S.coll[k].paid = extra.paid; if (!extra.imported) S.coll[k].newAt = Date.now(); }
@@ -1344,7 +1364,7 @@ function cardIndex() {
   for (const d of Object.values(S.decks)) for (const c of Object.values(d.cards)) { let m = decks.get(c.name); if (!m) decks.set(c.name, m = new Map()); m.set(d.id, (m.get(d.id) || 0) + c.qty); }
   IDX.owned = owned; IDX.decks = decks; IDX.built = IDX.v; return IDX;
 }
-const staleIndex = () => { IDX.v++; };
+const staleIndex = () => { IDX.v++; PRICE_EPOCH++; };
 function ownedByName(name) { return cardIndex().owned.get(name) || 0; }
 // value of a binder or of the whole collection (owned copies; a wishlist binder is priced as quotes). n counts entries by
 // what their price is (exact, estimate, pending, unknown); a missing price is never counted as $0, it's left out and counted.
@@ -1393,6 +1413,7 @@ async function priceFallback() {
     if (validPrice((c.prices || {})[PKEY[e.finish] || "usd"]) == null) continue;
     e.prices = c.prices; e.priceFrom = "en"; n++;
   }
+  if (n) PRICE_EPOCH++;
   return n;
 }
 /* ---------- price alerts ----------
@@ -1567,6 +1588,7 @@ async function refreshPrices(quiet) {
     const keepE = ["finish", "qty", "binder", "added"];
     for (const k in S.coll) { const e = S.coll[k], s = map[e.id]; if (s) { const keep = {}; keepE.forEach(f => keep[f] = e[f]); delete e.priceFrom; Object.assign(e, s, keep); } }
     for (const d of Object.values(S.decks)) for (const k in d.cards) { const c = d.cards[k], s = map[c.id]; if (s) { const keep = { qty: c.qty, side: c.side }; Object.assign(c, s, keep); } }
+    PRICE_EPOCH++;                                            // fresh prices: the alerts and history below see them
     for (const x of S.trade.get) if (map[x.card.id]) x.card = map[x.card.id];
     for (const x of Object.values(S.spec || {})) { const c = map[x.card.id]; if (!c) continue; x.card = c; specRecord(x); }
     refreshMsg = "Filling in missing prices…"; updRefreshBtn();
@@ -2299,7 +2321,7 @@ function drawCollList() {
   const filtered = !!(q || pred), nCards = rows.reduce((n, [, e]) => n + e.qty, 0);
   cv.lastN = { entries: rows.length, cards: nCards, of: inBinder, ofCards: inBinderCards };
   const cn = $("#cfN"); if (cn) cn.textContent = filtered ? `${nCards.toLocaleString()} card${nCards === 1 ? "" : "s"} match` : "";
-  const val = e => (entryPrice(e).v || 0) * e.qty;
+  const vals = new Map(), val = e => { let v = vals.get(e); if (v === undefined) vals.set(e, v = (entryPrice(e).v || 0) * e.qty); return v; };     // once per entry, not per comparison
   const chg = e => { const c = phChange(e); return c ? c.d * e.qty : 0; };
   const cmp = { value: (a, b) => val(b[1]) - val(a[1]), change: (a, b) => Math.abs(chg(b[1])) - Math.abs(chg(a[1])), name: (a, b) => a[1].name.localeCompare(b[1].name),
     set: (a, b) => a[1].set.localeCompare(b[1].set) || (parseInt(a[1].num) || 0) - (parseInt(b[1].num) || 0), recent: (a, b) => Math.max(b[1].added || 0, b[1].scanned || 0) - Math.max(a[1].added || 0, a[1].scanned || 0),
@@ -6308,7 +6330,18 @@ function dvCount(n, r) {
   else { n[r.status]++; if (r.how === "english") n.english++; if (r.how === "cheapest-nonfoil") n.cheapest++; if (r.how === "foil-replacement") n.foilRepl++; }
 }
 // ctx: as resolvePrice's. Without ctx.printMeta, owned printings not checked yet are queued for checking.
+const DV_MEMO = new WeakMap();       // deck → its last value and what it was worked out from
 function deckValue(d, ctx = {}) {
+  // with the app's own lookups (no ctx), kept on the deck until a price input changes (PRICE_EPOCH: saves, lookups, checks)
+  // (and the deck's cards: what's in it, how many and where, so an edit not saved yet still counts)
+  const dflt = !Object.keys(ctx).length, sh = shareCopies(), mm = dflt && DV_MEMO.get(d);
+  let sig = ""; if (dflt) for (const k in d.cards) { const c = d.cards[k]; sig += k + ":" + c.qty + (c.side ? "s" : "") + ";"; }
+  if (mm && mm.ep === PRICE_EPOCH && mm.share === sh && mm.sig === sig) return mm.v;
+  const v = deckValueWork(d, ctx);
+  if (dflt) DV_MEMO.set(d, { ep: PRICE_EPOCH, share: sh, sig, v });
+  return v;
+}
+function deckValueWork(d, ctx) {
   const share = shareCopies(), copies = ownedCopies(), need = new Map(), check = [];
   for (const c of Object.values(d.cards)) { let n = need.get(c.name); if (!n) need.set(c.name, n = { main: 0, side: 0, ids: new Set(), card: c }); n[c.side ? "side" : "main"] += c.qty; n.ids.add(c.id); }
   const sec = () => ({ owned: 0, ownedN: 0, cost: 0, missingN: 0, total: 0, priced: 0, n: dvCounts(), units: [] });
