@@ -13,4 +13,7 @@ const V3_SIDEBOARD = {"main":350.35,"side":6.47,"combined":356.82};
 const V3_HISTORY_GUARDS = {"label":"SYNTHETIC lookup states on the real Brago list (no collection)","pending":{"status":"incomplete","history":{"record":false,"why":"1 price(s) pending"},"shown":275.75},"failed":{"status":"incomplete","history":{"record":false,"why":"1 lookup(s) failed"}}};
 // the collection value with this collection (owned entries; the wishlist entry left out)
 const V3_COLLECTION = {"value":2328.25,"n":{"exact":414,"estimate":11,"english":1,"cheapest":1,"unknown":0,"pending":0}};
-module.exports = { ENTRIES, V3_OWNED, V3_SIDEBOARD, V3_HISTORY_GUARDS, V3_COLLECTION };
+// regular quotes for 9 deck printings (wishlist, lists, search): 7 printed only in foil (their foil price, labelled), 2 digital-only (no price)
+// each: [card, set/number, status, how, value]
+const V3_QUOTES = [["Goblin Chirurgeon","me1/94","unknown","none",null],["Goblin Lackey","vma/167","unknown","none",null],["Warren Instigator","ddt/32","estimate","foil-only printing",11.6],["Impact Tremors","fdn/717","estimate","foil-only printing",3.84],["Wyleth, Soul of Steel","cmr/362","estimate","foil-only printing",2],["Boros Charm","fdn/721","estimate","foil-only printing",4.75],["Venser, the Sojourner","ddi/1","estimate","foil-only printing",4.98],["Ezuri, Renegade Leader","ddu/1","estimate","foil-only printing",20.97],["Imperious Perfect","fdn/719","estimate","foil-only printing",0.37]];
+module.exports = { ENTRIES, V3_OWNED, V3_SIDEBOARD, V3_HISTORY_GUARDS, V3_COLLECTION, V3_QUOTES };

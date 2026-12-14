@@ -26,6 +26,8 @@ async function run(ctxOpts, shot) {
   await p.waitForTimeout(300);
   R.before = await p.evaluate(() => JSON.stringify(S.coll));
   const tiles = () => p.$$eval("#dash .tile b", a => a.map(x => x.textContent));
+  // the card with no price of its own has been looked up at its cheapest printing (none here), so the value isn't "pending" any more
+  await p.waitForFunction(() => !/pending/.test(document.querySelector("#dash").textContent), null, { timeout: 8000 }).catch(() => {});
   R.tiles = await tiles();
   R.noPrice = await p.$eval("#dash", d => d.textContent.includes("1 card has no price"));
   R.top = await p.$$eval(".dash2 .box:first-child .mvrow .nm", a => a.map(x => x.textContent.trim().split(" ").slice(0, 2).join(" ")));
@@ -39,6 +41,7 @@ async function run(ctxOpts, shot) {
   await p.click('#dash [data-dash="rare"]'); await p.waitForTimeout(150); R.rare = (await p.$$eval("#clist .item .name", a => a.map(x => x.textContent))).sort();
   // Sets tile → Search → Sets → pick MH3
   await p.click('#dash [data-dash="sets"]'); await p.waitForTimeout(200);
+  await p.waitForSelector("#setsBody [data-set]", { timeout: 8000 }).catch(() => {});      // the set list has loaded (can wait behind a background price check)
   R.sets = await p.$$eval("#setsBody [data-set]", a => a.map(x => x.dataset.set));
   await p.click('#setsBody [data-set="mh3"]'); await p.waitForSelector("#sdMine"); await p.click("#sdMine"); await p.waitForTimeout(300);
   R.mh3 = (await p.$$eval("#clist .item .name", a => a.map(x => x.textContent))).sort(); R.rarGone = !(await p.$("#cfChips [data-fx=rarity]"));

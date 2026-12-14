@@ -268,10 +268,15 @@ async function run(opts, label) {
     mk("g", "Goblins", "Krenko, Mob Boss", ["Goblins", "Spellslinger", "Control"], [["Mountain", 36], ["Goblin Chieftain", 1], ["Goblin King", 1], ["Goblin Warchief", 1], ["Goblin Matron", 1], ["Goblin Piledriver", 1], ["Krenko's Command", 2], ["Pashalik Mons", 1], ["Skirk Prospector", 1], ["Skullclamp", 1], ["Goblin Grenade", 1], ["Impact Tremors", 1], ["Blasphemous Act", 1], ["Kiki-Jiki, Mirror Breaker", 1], ["Zealous Conscripts", 1], ["Thornbite Staff", 1], ["Staff of Domination", 1], ["Faithless Looting", 1], ["Hazoret's Monument", 1], ["Blood Moon", 1], ["Grenzo, Havoc Raiser", 1], ["Kor Skyfisher", 1], ["Test Relic", 1], ["Elvish Archdruid", 1]]);
     mk("b", "Blink", "Krenko, Mob Boss", ["Blink"], [["Mountain", 36], ["Kor Skyfisher", 1], ["Cloudshift", 1], ["Solemn Simulacrum", 1]]);
     S.roles = { "Blood Moon": ["Protection"] };                                                     // a custom correction: left exactly as it is
-    addToColl(slim(CARD("Goblin King")), "nonfoil", 3, "main", true); save();
+    addToColl(slim(CARD("Goblin King")), "nonfoil", 3, "main", true); S.meta.pricedAt = Date.now(); save();
   });
   await p.waitForTimeout(500);
-  const state = () => p.evaluate(async () => JSON.stringify({ S, ls: Object.keys(localStorage).sort().map(k => [k, localStorage.getItem(k)]), base: await idbGet("syncBase").catch(() => null) }));
+  // (local storage without "dh-sf-": that is only when Scryfall was last asked, kept so requests stay spaced out, not your data;
+  //  a background price lookup started by the screen can update it)
+  const state = () => p.evaluate(async () => JSON.stringify({ S, ls: Object.keys(localStorage).filter(k => !/^dh-sf-/.test(k)).sort().map(k => [k, localStorage.getItem(k)]), base: await idbGet("syncBase").catch(() => null) }));
+  // background work started earlier has finished first (printing checks, cheapest-printing lookups), so the
+  // "before" picture isn't taken halfway through it
+  await p.waitForFunction(() => !refreshing && !VERIFY.busy && !VERIFY.q.size && !svcBusy && !svcFlushT && !svcWant.size, null, { timeout: 30000 }).catch(() => {}); await p.waitForTimeout(300);
   const s0 = await state();
   const open = async id => { await p.evaluate(id => { deckTab[id] = "balance"; balMode[id] = "optimize"; go("decks", id); }, id); await p.waitForSelector("#op-strat", { state: "attached" }); await p.$$eval("#op details", a => a.forEach(d => { d.open = true; })); };
   await open("g");

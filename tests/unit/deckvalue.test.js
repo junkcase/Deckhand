@@ -92,13 +92,13 @@ const near = (a, b) => Math.abs(a - b) < 0.005;
   brago.vh = [[day - 1, 250]];
   T.PRICESVC.set(bk, { state: "failed", at: Date.now() });
   let rec = await T.recordDeckHistory();
-  ok(rec.wrote === 0 && rec.skipped[0] === "Brago: 1 lookup(s) failed" && JSON.stringify(brago.vh) === JSON.stringify([[day - 1, 250]]), "a deck with a failed lookup isn't recorded that day; earlier history is untouched");
+  ok(rec.decks === 0 && rec.skipped[0] === "Brago: 1 lookup(s) failed" && JSON.stringify(brago.vh) === JSON.stringify([[day - 1, 250]]), "a deck with a failed lookup isn't recorded that day; earlier history is untouched");
   T.PRICESVC.set(bk, { state: "pending" });
   rec = await T.recordDeckHistory();
-  ok(rec.wrote === 0 && /pending/.test(rec.skipped[0]) && brago.vh.length === 1, "a deck with a price still pending (and nothing left to look it up) isn't recorded");
+  ok(rec.decks === 0 && /pending/.test(rec.skipped[0]) && brago.vh.length === 1, "a deck with a price still pending (and nothing left to look it up) isn't recorded");
   T.PRICESVC.set(bk, good);
   rec = await T.recordDeckHistory();
-  ok(rec.wrote === 1 && JSON.stringify(brago.vh.at(-1)) === JSON.stringify([day, V3_DECK_TOTALS.brago]), `all prices in: recorded as [day, value] = [${brago.vh.at(-1)}]`);
+  ok(rec.decks === 1 && JSON.stringify(brago.vh.at(-1)) === JSON.stringify([day, V3_DECK_TOTALS.brago]), `all prices in: recorded as [day, value] = [${brago.vh.at(-1)}]`);
   brago.cards[Object.keys(brago.cards)[1]].qty++;
   rec = await T.recordDeckHistory();
   ok(brago.vh.length === 2 && brago.vh.at(-1)[0] === day && brago.vh.at(-1)[1] > V3_DECK_TOTALS.brago, "a second update the same day replaces that day's value (one point a day)");
@@ -108,7 +108,7 @@ const near = (a, b) => Math.abs(a - b) < 0.005;
   // a deck whose prices are being looked up waits for them, then records
   T.PRICESVC.delete(bk); brago.vh = [];
   rec = await T.recordDeckHistory();
-  ok(rec.wrote === 1 && brago.vh.length === 1 && near(brago.vh[0][1], V3_DECK_TOTALS.brago), "a price not looked up yet: recording waits for the lookup, then writes the full value");
+  ok(rec.decks === 1 && brago.vh.length === 1 && near(brago.vh[0][1], V3_DECK_TOTALS.brago), "a price not looked up yet: recording waits for the lookup, then writes the full value");
   Object.assign(S.decks, keep);
 
   // 5. the screens that show a deck's value: never blank, NaN or $0.00 for a priced deck; they fill in when prices arrive

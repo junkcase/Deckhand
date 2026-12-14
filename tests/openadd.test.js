@@ -36,6 +36,8 @@ const newest = n => ALL.filter(c => c.name === n)[0];
   await p.click("#sheetClose"); await p.waitForTimeout(200);
   ok(/Sol Ring/.test(await p.evaluate(() => document.querySelector("#dl").textContent)), "closing returns to the deck, updated");
   await p.fill("#dAdd", ""); await p.click("#dAdd"); await p.keyboard.type("cmm 410"); await p.keyboard.press("Enter"); await p.waitForTimeout(700);
+  // the card has been looked up and its sheet opened (a condition, not a fixed time: the lookup can wait behind a background price check)
+  await p.waitForFunction(() => /In Krenko/.test((document.querySelector("#sheetBody") || {}).textContent || ""), null, { timeout: 5000 }).catch(() => {});
   ok(/In Krenko/.test(await sheet()), "also opens after adding by set + number");
   await p.click("#sheetClose"); await p.waitForTimeout(200);
   // sideboard option in non-Commander decks

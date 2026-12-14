@@ -228,10 +228,15 @@ async function run(opts, label) {
     const mk = (id, cmd, names) => { const d = { id, name: id, format: "commander", cmdr: [], cards: {}, themes: [], created: 1, updated: 9 }; S.decks[id] = d; addToDeck(d, CARD(cmd), 1, false, true); d.cmdr = Object.keys(d.cards); addToDeck(d, CARD("Mountain"), 30, false, true); for (const [n, q] of names) addToDeck(d, CARD(n), q, false, true); return d; };
     mk("s", "Grenzo, Havoc Raiser", [["Skullclamp", 1], ["Mogg War Marshal", 2], ["Solemn Simulacrum", 1], ["Lightning Bolt", 1]]);
     mk("ok", "Krenko, Mob Boss", [["Krenko's Command", 1], ["Intangible Virtue", 1], ["Mirkwood Bats", 1]]);
-    S.roles = { "Lightning Bolt": ["Removal", "Protection"] }; addToColl(slim(CARD("Viscera Seer")), "nonfoil", 2, "main", true); save();
+    S.roles = { "Lightning Bolt": ["Removal", "Protection"] }; addToColl(slim(CARD("Viscera Seer")), "nonfoil", 2, "main", true); S.meta.pricedAt = Date.now(); save();
   });
   await p.waitForTimeout(500);
-  const state = () => p.evaluate(async () => JSON.stringify({ S, ls: Object.keys(localStorage).sort().map(k => [k, localStorage.getItem(k)]), base: await idbGet("syncBase").catch(() => null) }));
+  // (local storage without "dh-sf-": that is only when Scryfall was last asked, kept so requests stay spaced out, not your data;
+  //  a background price lookup started by the screen can update it)
+  const state = () => p.evaluate(async () => JSON.stringify({ S, ls: Object.keys(localStorage).filter(k => !/^dh-sf-/.test(k)).sort().map(k => [k, localStorage.getItem(k)]), base: await idbGet("syncBase").catch(() => null) }));
+  // background work started earlier has finished first (printing checks, cheapest-printing lookups), so the
+  // "before" picture isn't taken halfway through it
+  await p.waitForFunction(() => !refreshing && !VERIFY.busy && !VERIFY.q.size && !svcBusy && !svcFlushT && !svcWant.size, null, { timeout: 30000 }).catch(() => {}); await p.waitForTimeout(300);
   const s0 = await state();
   const open = async id => { await p.evaluate(id => { deckTab[id] = "balance"; balMode[id] = "optimize"; go("decks", id); }, id); await p.waitForSelector("#opImb", { state: "attached" }); await p.$$eval("#op details", a => a.forEach(d => { d.open = true; })); };
   await open("s");

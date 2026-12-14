@@ -697,8 +697,9 @@ function sf(path, body, opts = {}) {
     sfSent = performance.now(); if (slow) sfSentSlow = sfSent;
     let r;
     try {
-      // something you're waiting on gives up on a stalled connection after 8 s (and is tried again) instead of hanging
-      const ac = opts.now && typeof AbortController === "function" ? new AbortController() : null, tm = ac ? setTimeout(() => ac.abort(), 8000) : null;
+      // something you're waiting on gives up on a stalled connection after 8 s (and is tried again) instead of hanging; so does the
+      // shared price lookup (opts.stall), which takes turns with other work and mustn't hold the queue up
+      const ac = (opts.now || opts.stall) && typeof AbortController === "function" ? new AbortController() : null, tm = ac ? setTimeout(() => ac.abort(), 8000) : null;
       r = await fetch(path.startsWith("http") ? path : API + path, {
         signal: ac ? ac.signal : undefined,
         method: body ? "POST" : "GET",
@@ -799,7 +800,7 @@ const isSlim = c => c && c.img !== undefined && c.oid !== undefined;
 const TAGS = { stapleTop: 100, staple: 1000, bulk: 0.25, bulkRare: 1, sleeve: 5 };
 function cardTags(c, finish = "nonfoil") {
   if (!c) return [];
-  const out = [], er = c.er != null ? c.er : c.edhrec_rank, p = priceOf(c, finish), hi = c.rarity === "rare" || c.rarity === "mythic";
+  const out = [], er = c.er != null ? c.er : c.edhrec_rank, p = quotePrice(c, finish).v, hi = c.rarity === "rare" || c.rarity === "mythic";
   if (er && er <= TAGS.stapleTop) out.push({ k: "staple", label: "Top staple", tip: `#${er} most-played in Commander (EDHREC)` });
   else if (er && er <= TAGS.staple) out.push({ k: "staple", label: "Staple", tip: `#${er} most-played in Commander (EDHREC)` });
   if (p != null && p >= TAGS.sleeve) out.push({ k: "sleeve", label: "Worth sleeving", tip: `${money(p)}: $5 or more` });
@@ -917,6 +918,38 @@ function replaceOf(s) {
   if (s.foil) return PR(s.foil.price, "estimate", "foil-replacement", "foil", s.foil.print);
   return PR(null, "unknown", "none", null, null, "no-price");
 }
+/* ---- Prices on screens ----
+   A copy you own: entryPrice(e) (owned mode; a wishlist entry is a quote). A card shown on its own (search, lists, scans, trades
+   you'd get): quotePrice(card, finish). Alerts, price history, the watchlist and movers: exactPrice() — this printing's own
+   price in that finish, never another printing's. A printing whose paper/digital status isn't known yet is queued for checking. */
+const askVerify = (c, r) => { if (c && c.id && r.how === "unverified-printing" || c && c.id && r.why === "no-price" && physicalStatus(c) === "unverified") needVerify([c.id]); return r; };
+const ownedPrice = e => askVerify(e, resolvePrice(e, PKEY[e.finish] ? e.finish : "nonfoil", "owned"));
+const quotePrice = (c, finish = "nonfoil") => c ? askVerify(c, resolvePrice(c, PKEY[finish] ? finish : "nonfoil", "quote")) : PR(null, "unknown", "none", null, null, "no-price");
+const entryPrice = e => isWish(e.binder) ? quotePrice(e, e.finish) : ownedPrice(e);
+// alerts, price history, the watchlist and movers: this printing's own price in this finish. Never another printing's, another
+// finish's or a borrowed English price, and never a printing known to be digital-only; a printing whose paper status is still
+// being checked counts (digital-only printings don't carry dollar prices, so waiting for the check would only leave these empty).
+const exactPrice = (c, finish = "nonfoil") => { const r = quotePrice(c, finish); return r.status === "exact" || r.how === "unverified-printing" ? r.v : null; };
+// what a price is based on, in words (tooltips, the value sheet, the CSV "Price basis" column)
+function priceBasis(r) {
+  if (r.status === "exact") return "exact";
+  if (r.status === "pending") return "pending: still being looked up";
+  if (r.status === "unknown") return r.why === "lookup-failed" ? "unknown: the lookup failed" : "unknown: no price";
+  const at = r.from ? ` (${(r.from.set || "").toUpperCase()} #${r.from.num})` : "";
+  return "estimate: " + ({ "cheapest-nonfoil": "cheapest regular printing" + at, "foil-replacement": "cheapest foil printing (no regular price)" + at,
+    english: "English printing" + at, "unverified-printing": "printing not yet verified", "regular-estimate": "regular price (no foil price)",
+    "foil-only printing": "foil-only printing", "regular-only printing": "regular-only printing" }[r.how] || r.how);
+}
+// a price on screen: the amount, marked "est." with the basis as a tooltip when it isn't exact; "—" when there's none
+// the CSV "Price basis" column: how Deckhand values the row (the existing "Price USD" column stays the stored price, as before)
+const csvBasis = r => r.status === "estimate" ? `${priceBasis(r)}: ${r.v.toFixed(2)}` : priceBasis(r);
+function priceHTML(r, mult = 1) {
+  if (r.v == null) return `<span class="muted" title="${esc(priceBasis(r))}">${r.status === "pending" ? "…" : "—"}</span>`;
+  const amt = money(r.v * mult); return r.status === "exact" ? amt : `<span title="${esc(priceBasis(r))}">${amt} <span class="small muted">est.</span></span>`;
+}
+// totals over priced things, with what isn't counted: { value, priced, n: {exact, estimate, pending, unknown, english, cheapest} }
+const priceCounts = () => ({ exact: 0, estimate: 0, pending: 0, unknown: 0, failed: 0, english: 0, cheapest: 0 });
+function countPrice(n, r) { if (r.status === "unknown" && r.why === "lookup-failed") n.failed++; else n[r.status]++; if (r.how === "english") n.english++; if (r.how === "cheapest-nonfoil") n.cheapest++; }
 // Something about prices changed (a lookup finished): screens that show values can listen. Several changes make one call.
 const priceListeners = new Set();
 let priceChangeT = null;
@@ -939,7 +972,7 @@ function cheapestAnswer(card) {
   if (s && !(s.state === "failed" && Date.now() - s.at > 30000)) return s;
   wantCheapest([card]); return PRICESVC.get(k);
 }
-function wantCheapest(cards) {
+function wantCheapest(cards, soon = false) {          // soon: someone is waiting on these (Upgrade with a price cap): no quiet second
   for (const c of cards) { const k = String(c.name).toLowerCase(), s = PRICESVC.get(k);
     if (s && !(s.state === "failed" && Date.now() - s.at > 30000)) continue;
     PRICESVC.set(k, { state: "pending" }); svcWant.set(k, { name: c.name, oid: cardOid(c) }); }
@@ -947,13 +980,13 @@ function wantCheapest(cards) {
   // start once the screen has been quiet for a second (at most 3 s after the first name): what you're doing goes first,
   // and names asked for close together are looked up together
   const now = Date.now(); if (!svcFlushT) svcFirstAt = now;
-  clearTimeout(svcFlushT); svcFlushT = setTimeout(() => { svcFlushT = null; svcRun(); }, Math.max(0, Math.min(SVC_QUIET, svcFirstAt + SVC_QUIET_MAX - now)));
+  clearTimeout(svcFlushT); svcFlushT = setTimeout(() => { svcFlushT = null; svcRun(); }, soon ? 0 : Math.max(0, Math.min(SVC_QUIET, svcFirstAt + SVC_QUIET_MAX - now)));
 }
 // every page of one search, in the background queue; "no cards found" is an empty answer, not an error
 async function svcSearchAll(q, params) {
   const rows = []; let url = `/cards/search?q=${encodeURIComponent(q)}&${params}`;
   while (url) {
-    let r; await bgYield(); try { r = await sf(url, null, { queue: true }); } catch (e) { if (e.status === 404) break; throw e; }
+    let r; await bgYield(); try { r = await sf(url, null, { queue: true, stall: true }); } catch (e) { if (e.status === 404) break; throw e; }
     for (const c of r.data || []) { noteMeta(c); rows.push(c); }
     url = r.has_more && r.next_page ? r.next_page : null;
   }
@@ -973,9 +1006,13 @@ function svcRun() {
         catch (e) { for (const b of batch) PRICESVC.set(b.name.toLowerCase(), { state: "failed", at: Date.now() }); priceChanged(); continue; }
         for (const b of batch) {
           const mine = rows.filter(c => svcFront(c.name) === svcFront(b.name));
+          // a card asked for by name only (no oracle id saved with it): the card of that name, not a token or art card that shares it
+          if (!b.oid) b.oid = (mine.find(c => !/token|emblem|art_series|double_faced_token/.test(c.layout || "")) || {}).oracle_id || "";
           let a = pickCheapest(mine, b.oid);
           if (!a.nonfoil) {                                                   // no regular price anywhere: look at foil prices too
-            try { a = pickCheapest((await svcSearchAll(`!"${b.name.replace(/"/g, "")}" game:paper include:extras`, "unique=prints&include_extras=true")).filter(c => svcFront(c.name) === svcFront(b.name)), b.oid); }
+            try { const fr = (await svcSearchAll(`!"${b.name.replace(/"/g, "")}" game:paper include:extras`, "unique=prints&include_extras=true")).filter(c => svcFront(c.name) === svcFront(b.name));
+              if (!b.oid) b.oid = (fr.find(c => !/token|emblem|art_series|double_faced_token/.test(c.layout || "")) || {}).oracle_id || "";
+              a = pickCheapest(fr, b.oid); }
             catch (e) { a = { state: "failed" }; }
           }
           const keep = x => x ? { print: slim(x.print), price: x.price } : null;
@@ -1309,16 +1346,26 @@ function cardIndex() {
 }
 const staleIndex = () => { IDX.v++; };
 function ownedByName(name) { return cardIndex().owned.get(name) || 0; }
+// value of a binder or of the whole collection (owned copies; a wishlist binder is priced as quotes). n counts entries by
+// what their price is (exact, estimate, pending, unknown); a missing price is never counted as $0, it's left out and counted.
+// the collection value tile: never "$0.00" for prices still loading; says what isn't in the total yet. Updates itself.
+function collValueText(t, seal) {
+  const v = t.value + (seal && seal.n ? seal.value : 0), gaps = [t.n.pending && `${t.n.pending} pending`, t.n.failed && `${t.n.failed} couldn't be looked up`].filter(Boolean);
+  if (!v && t.n.pending) return "pricing…";
+  return money(v) + (gaps.length ? ` <span class="small muted">(${gaps.join(", ")})</span>` : "");
+}
+priceListeners.add(() => { const el = $("#cValue"); if (el) el.innerHTML = collValueText(collTotals(cv.binder), cv.binder === "all" ? sealedTotals() : null); });
 function collTotals(filter) {
-  let cards = 0, value = 0, paid = 0, paidN = 0, paidNow = 0; const uniq = new Set();
+  let cards = 0, value = 0, paid = 0, paidN = 0, paidNow = 0; const uniq = new Set(), n = priceCounts();
   for (const k in S.coll) {
     const e = S.coll[k];
     if (filter === "all" ? isWish(e.binder) : e.binder !== filter) continue;
-    const v = (priceOf(e, e.finish) || 0) * e.qty;
-    cards += e.qty; uniq.add(e.oid || e.name); value += v;
-    if (e.paid != null) { paid += e.paid * e.qty; paidN += e.qty; paidNow += v; }
+    const r = entryPrice(e); countPrice(n, r);
+    cards += e.qty; uniq.add(e.oid || e.name); if (r.v != null) value += r.v * e.qty;
+    if (e.paid != null && r.v != null) { paid += e.paid * e.qty; paidN += e.qty; paidNow += r.v * e.qty; }
   }
-  return { cards, uniq: uniq.size, value, paid, paidN, paidNow };
+  value = Math.round(value * 100) / 100;
+  return { cards, uniq: uniq.size, value, paid, paidN, paidNow, n, complete: !n.pending && !n.failed };
 }
 function binderByName(name) {
   name = (name || "").trim(); if (!name) return defaultBinder();
@@ -1331,20 +1378,19 @@ const binderOptions = sel => Object.values(S.binders).map(b => `<option value="$
 /* ---------- prices: refresh, history, alerts ---------- */
 // Scryfall has no price for most non-English printings (and some promos). Use the English
 // printing of the same set and number instead, like ManaBox does, and mark it.
+// Only copies you own (not the wishlist), only when the exact finish has no valid price, and only the English printing with the
+// same set and number (never another printing found by name).
 async function priceFallback() {
-  const need = Object.values(S.coll).filter(e => e.set && e.num && (e.priceFrom === "en" || priceOf(e, e.finish) == null));
+  const need = Object.values(S.coll).filter(e => e.set && e.num && e.lang && e.lang !== "en" && !isWish(e.binder) && (e.priceFrom === "en" || validPrice((e.prices || {})[PKEY[e.finish] || "usd"]) == null));
   if (!need.length) return 0;
   const keys = [...new Set(need.map(e => e.set + "|" + e.num))];
   let found = [];
   try { found = (await cardsByIdentifiers(keys.map(k => { const [set, collector_number] = k.split("|"); return { set, collector_number }; }))).found; } catch (e) { return 0; }
   const en = {}; for (const c of found) if ((c.lang || "en") === "en") en[c.set + "|" + c.collector_number] = c;
-  // anything still missing: try the cheapest-to-find English printing by name
-  const left = [...new Set(need.filter(e => !en[e.set + "|" + e.num]).map(e => e.name))];
-  if (left.length) { try { for (const c of (await cardsByIdentifiers(left.map(name => ({ name })))).found) en["name|" + c.name] = c; } catch (e) {} }
   let n = 0;
   for (const e of need) {
-    const c = en[e.set + "|" + e.num] || en["name|" + e.name]; if (!c || c.id === e.id) continue;
-    if (priceOf({ prices: c.prices }, e.finish) == null) continue;
+    const c = en[e.set + "|" + e.num]; if (!c || c.id === e.id) continue;
+    if (validPrice((c.prices || {})[PKEY[e.finish] || "usd"]) == null) continue;
     e.prices = c.prices; e.priceFrom = "en"; n++;
   }
   return n;
@@ -1384,11 +1430,12 @@ function normAlert(a) {
   a.log = a.log.filter(l => l && isFinite(l.at));
   return a;
 }
-// the price the alert watches: your own copy's price (which includes the English-price fallback), else the card's
+// the price the alert watches: this printing and finish, exact
 function alertPrice(k, a) {
   const [id, fin] = k.split("|");
-  for (const e of Object.values(S.coll)) if (e.id === id && e.finish === fin) { const p = priceOf(e, fin); if (p != null) return p; }
-  return a && a.prices ? priceOf(a, fin) : null;
+  // exact only: an estimate (another printing, the English price, a printing not yet verified) or a digital printing never fires
+  for (const e of Object.values(S.coll)) if (e.id === id && e.finish === fin && e.priceFrom !== "en") { const p = exactPrice(e, fin); if (p != null) return p; }
+  return a && a.prices ? exactPrice(Object.assign({ id }, a), fin) : null;
 }
 // a new or edited rule takes its % starting point and its direction from today's price
 function bindRule(r, p) {
@@ -1518,25 +1565,22 @@ async function refreshPrices(quiet) {
     const { found } = await cardsByIdentifiers([...ids].map(id => ({ id })), (d, n) => { refreshMsg = `Updating ${d}/${n}…`; updRefreshBtn(); });
     const map = {}; for (const c of found) map[c.id] = slim(c);
     const keepE = ["finish", "qty", "binder", "added"];
-    for (const k in S.coll) { const e = S.coll[k], s = map[e.id]; if (s) { const keep = {}; keepE.forEach(f => keep[f] = e[f]); Object.assign(e, s, keep); } }
+    for (const k in S.coll) { const e = S.coll[k], s = map[e.id]; if (s) { const keep = {}; keepE.forEach(f => keep[f] = e[f]); delete e.priceFrom; Object.assign(e, s, keep); } }
     for (const d of Object.values(S.decks)) for (const k in d.cards) { const c = d.cards[k], s = map[c.id]; if (s) { const keep = { qty: c.qty, side: c.side }; Object.assign(c, s, keep); } }
     for (const x of S.trade.get) if (map[x.card.id]) x.card = map[x.card.id];
     for (const x of Object.values(S.spec || {})) { const c = map[x.card.id]; if (!c) continue; x.card = c; specRecord(x); }
     refreshMsg = "Filling in missing prices…"; updRefreshBtn();
     await priceFallback();
     const live = new Set();
-    for (const e of Object.values(S.coll)) { const k = pkey(e.id, e.finish); live.add(k); recordPH(k, priceOf(e, e.finish)); }
+    for (const e of Object.values(S.coll)) { const k = pkey(e.id, e.finish); live.add(k); recordPH(k, exactPrice(e, e.finish)); }
     let hits = 0;
     for (const k in S.alerts) {
       const a = S.alerts[k], [id, fin] = k.split("|"), s = map[id]; live.add(k);
       if (!s) continue;
-      a.prices = s.prices; a.img = s.img; recordPH(k, priceOf(s, fin));
+      a.prices = s.prices; a.img = s.img; recordPH(k, exactPrice(s, fin));
     }
     hits = checkAlerts();
     for (const k in S.ph) if (!live.has(k)) delete S.ph[k];
-    const v = collTotals("all").value + sealedTotals().value, d = today(), last = S.hist[S.hist.length - 1];
-    if (last && last.d === d) last.v = v; else S.hist.push({ d, v });
-    if (S.hist.length > 365) S.hist.splice(0, S.hist.length - 365);
     S.meta.pricedAt = Date.now(); save();
     recordDeckHistory().catch(() => {});          // each deck's value for today, once its prices are all in (runs on in the background)
     toast(hits ? `Prices updated · ${hits} price alert${hits > 1 ? "s" : ""}` : "Prices updated");
@@ -1666,7 +1710,7 @@ function collPred(f) {
   if (f.format) T.push(e => !!e.leg && (e.leg[f.format] === "l" || e.leg[f.format] === "r"));
   const mv0 = fnum(f.mvMin), mv1 = fnum(f.mvMax); if (mv0 != null || mv1 != null) T.push(e => (mv0 == null || e.cmc >= mv0) && (mv1 == null || e.cmc <= mv1));
   const p0 = fnum(f.priceMin), p1 = fnum(f.priceMax);
-  if (p0 != null || p1 != null) T.push(e => { const p = priceOf(e, e.finish); return p != null && (p0 == null || p >= p0) && (p1 == null || p <= p1); });
+  if (p0 != null || p1 != null) T.push(e => { const p = entryPrice(e).v; return p != null && (p0 == null || p >= p0) && (p1 == null || p <= p1); });
   if (f.fin.length) T.push(e => f.fin.includes(e.finish));
   if (f.lang) T.push(e => (e.lang || "en") === f.lang);
   const o0 = fnum(f.ownMin), o1 = fnum(f.ownMax); if (o0 != null || o1 != null) T.push(e => { const n = X.owned.get(e.name) || 0; return (o0 == null || n >= o0) && (o1 == null || n <= o1); });
@@ -1747,7 +1791,7 @@ function collStats(binder) {
   for (const k in S.coll) {
     const e = S.coll[k], b = e.binder;
     if (binder === "all" ? (wish[b] ?? (wish[b] = isWish(b))) : b !== binder) continue;
-    const p = priceOf(e, e.finish);
+    const p = entryPrice(e).v;
     if (e.set) { const x = sets[e.set] || (sets[e.set] = { code: e.set, name: e.setName || e.set.toUpperCase(), n: 0, val: 0 }); x.n += e.qty; x.val += (p || 0) * e.qty; }
     if (e.rarity === "rare" || e.rarity === "mythic") rar[e.rarity] += e.qty;
     if (p == null) noPrice += e.qty; else keep5(top, [k, e], p * e.qty);
@@ -1794,7 +1838,7 @@ function wireCollFilters(st) {
 const setOpt = { sort: "n", all: false };
 function setOwned() {
   const m = {};
-  for (const e of Object.values(S.coll)) { if (isWish(e.binder) || !e.set) continue; const x = m[e.set] = m[e.set] || { nums: new Set(), n: 0, val: 0 }; x.nums.add(String(e.num)); x.n += e.qty; x.val += (priceOf(e, e.finish) || 0) * e.qty; }
+  for (const e of Object.values(S.coll)) { if (isWish(e.binder) || !e.set) continue; const x = m[e.set] = m[e.set] || { nums: new Set(), n: 0, val: 0 }; x.nums.add(String(e.num)); x.n += e.qty; x.val += (ownedPrice(e).v || 0) * e.qty; }
   return m;
 }
 const isMainNum = (num, printed) => /^\d+$/.test(String(num)) && +num >= 1 && +num <= printed;
@@ -1873,7 +1917,7 @@ const SETCARDS = {};       // set code -> every printing in the set (this sessio
 async function setCards(code) {
   if (SETCARDS[code]) return SETCARDS[code];
   const out = []; let url = `/cards/search?q=${encodeURIComponent("e:" + code)}&unique=prints&order=set&dir=asc&include_extras=true&include_variations=true`;
-  while (url) { const r = await sf(url); out.push(...(r.data || []).map(c => ({ id: c.id, name: c.name, num: c.collector_number, rarity: c.rarity, usd: priceOf(c, "nonfoil"), img: imgOf(c), card: c }))); url = r.has_more ? r.next_page : null; }
+  while (url) { const r = await sf(url); out.push(...(r.data || []).map(c => ({ id: c.id, name: c.name, num: c.collector_number, rarity: c.rarity, usd: quotePrice(c, "nonfoil").v, img: imgOf(c), card: c }))); url = r.has_more ? r.next_page : null; }
   return SETCARDS[code] = out;
 }
 /* Printing types inside a set, for "every printing" completion. Main-set numbers always count as the main set;
@@ -1897,7 +1941,7 @@ function setOwnedRows(code) {
   for (const [k, e] of Object.entries(S.coll)) {
     if (isWish(e.binder) || e.set !== code) continue;
     const r = m[e.num] = m[e.num] || { num: String(e.num), name: e.name, img: e.img, key: k, qty: 0, fin: {}, val: 0 };
-    r.qty += e.qty; r.fin[e.finish] = (r.fin[e.finish] || 0) + e.qty; r.val += (priceOf(e, e.finish) || 0) * e.qty; r.newAt = Math.max(r.newAt || 0, e.newAt || 0);
+    r.qty += e.qty; r.fin[e.finish] = (r.fin[e.finish] || 0) + e.qty; r.val += (ownedPrice(e).v || 0) * e.qty; r.newAt = Math.max(r.newAt || 0, e.newAt || 0);
   }
   return Object.values(m).sort((a, b) => (parseInt(a.num) || 1e9) - (parseInt(b.num) || 1e9) || a.num.localeCompare(b.num));
 }
@@ -2114,14 +2158,14 @@ function renderColl() {
       <button class="btn sm" data-alert="${esc(k)}">View</button><button class="btn sm ghost" data-seen="${esc(k)}" data-l="${esc(l.id)}">OK</button></div>`).join("")}${alertHits.length > 8 ? `<span class="small muted">and ${alertHits.length - 8} more under All alerts</span>` : ""}</div>` : ""}
     <div id="dash"><div class="summary"><button class="tile" data-dash="all"><span class="label">${wish ? "Wanted" : "Cards"}</span><b class="num">${t.cards.toLocaleString()}</b></button>
       <button class="tile" data-dash="name"><span class="label">Unique</span><b class="num">${t.uniq.toLocaleString()}</b></button>
-      <button class="tile" data-dash="value"><span class="label">${wish ? "Cost to buy" : "Value"}</span><b class="num gold" id="cValue">${money(t.value + (seal && seal.n ? seal.value : 0))}</b>${seal && seal.n ? `<span class="small muted num" id="cValSplit">Cards ${money(t.value)} · Sealed ${money(seal.value)}</span>` : ""}</button></div>
+      <button class="tile" data-dash="value"><span class="label">${wish ? "Cost to buy" : "Value"}</span><b class="num gold" id="cValue">${collValueText(t, seal)}</b>${seal && seal.n ? `<span class="small muted num" id="cValSplit">Cards ${money(t.value)} · Sealed ${money(seal.value)}</span>` : ""}</button></div>
       <div class="summary"><button class="tile" data-dash="sets"><span class="label">Sets</span><b class="num">${st.nSets.toLocaleString()}</b></button>
       <button class="tile" data-dash="rare"><span class="label">Rares</span><b class="num">${st.rar.rare.toLocaleString()}</b></button>
       <button class="tile" data-dash="mythic"><span class="label">Mythics</span><b class="num">${st.rar.mythic.toLocaleString()}</b></button></div>
       ${st.noPrice ? `<div class="small muted" style="margin-top:4px">${st.noPrice.toLocaleString()} card${st.noPrice === 1 ? " has" : "s have"} no price and ${st.noPrice === 1 ? "isn't" : "aren't"} counted in the ${wish ? "cost" : "value"}. <button class="linkbtn" id="dNoP">Details</button></div>` : ""}</div>
     ${st.top.length || st.recent.length ? `<div class="dash2">
       ${st.top.length ? `<div class="box" style="gap:0"><div class="row"><span class="label grow">Most valuable</span><button class="linkbtn small" data-dash="value">See all</button></div>
-        ${st.top.map(([k, e]) => `<button class="tap mvrow" data-mover="${esc(k)}" data-pv="${esc(e.img || "")}"><span class="nm">${esc(e.name)} <span class="small muted">${esc(e.set.toUpperCase())}${e.finish !== "nonfoil" ? " " + esc(e.finish) : ""}${e.qty > 1 ? " ×" + e.qty : ""}</span></span><span class="num small gold">${money((priceOf(e, e.finish) || 0) * e.qty)}</span></button>`).join("")}</div>` : ""}
+        ${st.top.map(([k, e]) => `<button class="tap mvrow" data-mover="${esc(k)}" data-pv="${esc(e.img || "")}"><span class="nm">${esc(e.name)} <span class="small muted">${esc(e.set.toUpperCase())}${e.finish !== "nonfoil" ? " " + esc(e.finish) : ""}${e.qty > 1 ? " ×" + e.qty : ""}</span></span><span class="num small gold">${priceHTML(entryPrice(e), e.qty)}</span></button>`).join("")}</div>` : ""}
       ${st.recent.length ? `<div class="box" style="gap:0"><div class="row"><span class="label grow">Recently added</span><button class="linkbtn small" data-dash="recent">See all</button></div>
         ${st.recent.map(([k, e]) => `<button class="tap mvrow" data-mover="${esc(k)}" data-pv="${esc(e.img || "")}"><span class="nm">${esc(e.name)} <span class="small muted">${esc(e.set.toUpperCase())}${e.qty > 1 ? " ×" + e.qty : ""}</span></span><span class="num small muted">${esc(scanWhen(st.when(e)))}</span></button>`).join("")}</div>` : ""}</div>` : ""}
     ${!wish && t.paidN ? `<div class="small">You paid <b class="num">${money(t.paid)}</b> for ${t.paidN.toLocaleString()} card${t.paidN === 1 ? "" : "s"} with a purchase price; they're worth <b class="num">${money(t.paidNow)}</b> now <b class="num ${t.paidNow >= t.paid ? "up" : "down"}">${signed(t.paidNow - t.paid)}${t.paid ? ` (${t.paidNow >= t.paid ? "+" : ""}${Math.round((t.paidNow - t.paid) / t.paid * 100)}%)` : ""}</b></div>` : ""}
@@ -2194,7 +2238,7 @@ function movers(binder, days) {
     if (binder === "all" ? isWish(e.binder) : e.binder !== binder) continue;
     const arr = S.ph[pkey(e.id, e.finish)]; if (!arr || !arr.length) continue;
     earliest = Math.min(earliest, arr[0][0]);
-    const then = priceAt(arr, base), now = priceOf(e, e.finish);
+    const then = priceAt(arr, base), now = exactPrice(e, e.finish);       // exact prices only, like the history they come from
     if (then == null || now == null) continue;
     n++; const d = now - then; tot += d * e.qty;
     if (Math.abs(d) >= 0.01) rows.push({ k, e, now, then, d, pct: then ? d / then : null, tot: d * e.qty });
@@ -2236,7 +2280,7 @@ function drawCollList() {
   const filtered = !!(q || pred), nCards = rows.reduce((n, [, e]) => n + e.qty, 0);
   cv.lastN = { entries: rows.length, cards: nCards, of: inBinder, ofCards: inBinderCards };
   const cn = $("#cfN"); if (cn) cn.textContent = filtered ? `${nCards.toLocaleString()} card${nCards === 1 ? "" : "s"} match` : "";
-  const val = e => (priceOf(e, e.finish) || 0) * e.qty;
+  const val = e => (entryPrice(e).v || 0) * e.qty;
   const chg = e => { const c = phChange(e); return c ? c.d * e.qty : 0; };
   const cmp = { value: (a, b) => val(b[1]) - val(a[1]), change: (a, b) => Math.abs(chg(b[1])) - Math.abs(chg(a[1])), name: (a, b) => a[1].name.localeCompare(b[1].name),
     set: (a, b) => a[1].set.localeCompare(b[1].set) || (parseInt(a[1].num) || 0) - (parseInt(b[1].num) || 0), recent: (a, b) => Math.max(b[1].added || 0, b[1].scanned || 0) - Math.max(a[1].added || 0, a[1].scanned || 0),
@@ -2267,9 +2311,9 @@ function drawCollList() {
       <button class="tap" data-open="${esc(k)}"><div class="name">${esc(e.name)}</div>
         <div class="meta"><span>${setIcon(e.set, e.rarity)} ${esc(e.set.toUpperCase())} #${esc(e.num)}</span>${e.finish !== "nonfoil" ? `<span class="chip foil">${esc(e.finish)}</span>` : ""}${e.cond && e.cond !== "NM" ? `<span class="chip warn" title="${esc((CONDS.find(c => c[0] === e.cond) || [])[1] || "")}">${esc(e.cond)}</span>` : ""}${e.lang && e.lang !== "en" ? `<span class="chip">${esc(e.lang.toUpperCase())}</span>` : ""}
           ${cv.binder === "all" && Object.keys(S.binders).length > 1 ? `<span class="chip">${esc(binderName(e.binder))}</span>` : ""}
-          <span class="num">${money(priceOf(e, e.finish))} ea</span>${e.priceFrom === "en" ? `<span class="chip" title="No price for this language, so the English printing's price is used">${esc((e.lang || "").toUpperCase())} · EN price</span>` : priceOf(e, e.finish) == null ? `<span class="chip warn">No price</span>` : ""}${c && c.d ? `<span class="num ${c.d > 0 ? "up" : "down"}">${signed(c.d)}</span>` : ""}
+          ${(r => `<span class="num">${priceHTML(r)} ea</span>${r.how === "english" ? `<span class="chip" title="No price for this language, so the English printing's price is used">${esc((e.lang || "").toUpperCase())} · EN price</span>` : r.v == null && r.status !== "pending" ? `<span class="chip warn">No price</span>` : ""}`)(entryPrice(e))}${c && c.d ? `<span class="num ${c.d > 0 ? "up" : "down"}">${signed(c.d)}</span>` : ""}
           ${e.scanned ? `<span class="scanned num" title="Last scanned ${esc(new Date(e.scanned).toLocaleString())}">Scanned ${esc(cv.sort === "scanned" ? clock(e.scanned) : scanWhen(e.scanned))}</span>` : ""}${deckChips(uses[e.name])}</div></button>
-      <div class="right"><span class="price gold num">${money(val(e))}</span>
+      <div class="right"><span class="price gold num">${priceHTML(entryPrice(e), e.qty)}</span>
         <span class="stepper"><button data-dec="${esc(k)}" aria-label="Remove one">−</button><span class="num">${e.qty}</span><button data-inc="${esc(k)}" aria-label="Add one">+</button></span></div></div>`; }).join("")}</div>
     ${rows.length > shown.length ? `<div class="row" style="margin-top:8px"><button class="btn" id="cMoreRows">Show ${Math.min(COLL_PAGE * 2, rows.length - shown.length)} more</button><span class="small muted grow">${shown.length.toLocaleString()} of ${rows.length.toLocaleString()} shown</span></div>` : ""}`;
   const mr = $("#cMoreRows"); if (mr) mr.onclick = () => { cv.limit = shown.length + COLL_PAGE * 2; drawCollList(); };
@@ -2296,8 +2340,9 @@ function drawCollList() {
 }
 function valueSheet() {
   const all = Object.values(S.coll), owned = all.filter(e => !isWish(e.binder));
-  const v = e => (priceOf(e, e.finish) || 0) * e.qty, sum = a => a.reduce((t, e) => t + v(e), 0), qty = a => a.reduce((t, e) => t + e.qty, 0);
-  const noPrice = owned.filter(e => priceOf(e, e.finish) == null), enPriced = owned.filter(e => e.priceFrom === "en");
+  const v = e => (entryPrice(e).v || 0) * e.qty, sum = a => a.reduce((t, e) => t + v(e), 0), qty = a => a.reduce((t, e) => t + e.qty, 0);
+  const noPrice = owned.filter(e => entryPrice(e).v == null), enPriced = owned.filter(e => entryPrice(e).how === "english");
+  const basis = owned.reduce((n, e) => (countPrice(n, entryPrice(e)), n), priceCounts()), estOwned = owned.filter(e => entryPrice(e).status === "estimate");
   const foreign = owned.filter(e => e.lang && e.lang !== "en");
   const wish = all.filter(e => isWish(e.binder));
   const byBinder = Object.values(S.binders).map(b => { const a = all.filter(e => e.binder === b.id); return { b, n: qty(a), val: sum(a) }; }).filter(x => x.n);
@@ -2313,10 +2358,11 @@ function valueSheet() {
         ${wish.length ? `<span class="small muted">Wishlists hold ${money(sum(wish))} of cards you want. If ManaBox counts those lists in its total, mark them as regular binders under ＋ Binders.</span>` : ""}</div>
       <div class="box"><span class="label">Normal vs foil</span>
         ${["nonfoil", "foil", "etched"].filter(f => fin(f).length).map(f => `<div class="kv"><span class="grow">${f === "nonfoil" ? "Normal" : esc(f[0].toUpperCase() + f.slice(1))}</span><span class="num small muted">${qty(fin(f)).toLocaleString()} card${qty(fin(f)) === 1 ? "" : "s"}</span><b class="num" style="min-width:84px;text-align:right">${money(sum(fin(f)))}</b></div>`).join("")}</div>
-      <div class="box ${noPrice.length ? "alert" : ""}"><span class="label">Cards counted as $0</span>
+      <div class="box ${noPrice.length ? "alert" : ""}"><span class="label">Cards without a price</span>
         ${noPrice.length ? `<span class="small">${qty(noPrice).toLocaleString()} cards have no price on Scryfall at all${noPrice.some(e => e.lang && e.lang !== "en") ? ", mostly non-English or special printings" : ", usually tokens, art cards, oversized or rare promos"}. Tap Update prices to try pricing them from the English printing again.</span>
           <div class="small muted">${noPrice.slice(0, 25).map(e => `${e.qty}× ${esc(e.name)} (${esc(e.set.toUpperCase())}${e.lang && e.lang !== "en" ? " · " + esc(e.lang.toUpperCase()) : ""})`).join(" · ")}${noPrice.length > 25 ? " · …" : ""}</div>`
           : `<span class="small">Every card has a price.</span>`}
+        <span class="small muted">${basis.exact.toLocaleString()} exact${basis.estimate ? ` · ${basis.estimate.toLocaleString()} estimated (${money(sum(estOwned))}): ${[basis.cheapest && `${basis.cheapest} at the cheapest regular printing`, basis.english && `${basis.english} at the English printing`, basis.estimate - basis.cheapest - basis.english > 0 && `${basis.estimate - basis.cheapest - basis.english} other (finish, or printing not yet verified)`].filter(Boolean).join(", ")}` : ""}${basis.pending ? ` · ${basis.pending} pending` : ""}${basis.failed ? ` · ${basis.failed} couldn't be looked up` : ""}. Cards without a price aren't counted as $0, they're left out.</span>
         ${enPriced.length ? `<span class="small muted">${qty(enPriced).toLocaleString()} non-English or special cards are priced using their English printing (${money(sum(enPriced))}).</span>` : ""}
         ${foreign.length && !enPriced.length && !noPrice.length ? `<span class="small muted">${qty(foreign)} non-English cards have their own prices.</span>` : ""}</div>
       ${li ? `<div class="box ${li.missingCards ? "alert" : ""}"><span class="label">Last import</span>
@@ -2342,7 +2388,7 @@ function dupList(o) {
     const inDecks = !qs.length ? 0 : shareCopies() ? Math.max(...qs) : qs.reduce((a, q) => a + q, 0);       // shared copies: the biggest single deck; otherwise all decks together
     const extra = own - inDecks - o.keep; if (extra <= 0) continue;
     // keep the most valuable copies, list the rest
-    const units = []; for (const [k, e] of ents) for (let i = 0; i < e.qty; i++) units.push([k, e, priceOf(e, e.finish) || 0]);
+    const units = []; for (const [k, e] of ents) for (let i = 0; i < e.qty; i++) units.push([k, e, ownedPrice(e).v || 0]);
     units.sort((a, b) => b[2] - a[2] || (a[1].finish === "nonfoil") - (b[1].finish === "nonfoil"));
     const take = units.slice(units.length - extra), moves = {};
     for (const [k] of take) moves[k] = (moves[k] || 0) + 1;
@@ -3546,10 +3592,10 @@ function ioSheet() {
     };
   });
   $("#ioCsv").onclick = () => {
-    const head = "Name,Set code,Set name,Collector number,Foil,Rarity,Quantity,Binder Name,Scryfall ID,Price USD,Condition,Language,Purchase price,Date added,Last scanned,First scanned";
+    const head = "Name,Set code,Set name,Collector number,Foil,Rarity,Quantity,Binder Name,Scryfall ID,Price USD,Condition,Language,Purchase price,Date added,Last scanned,First scanned,Price basis";
     const iso = t => t ? new Date(t).toISOString().replace("T", " ").slice(0, 16) : "";
     const q = s => `"${String(s ?? "").replace(/"/g, '""')}"`;
-    const lines = Object.values(S.coll).map(e => [q(e.name), q(e.set), q(e.setName), q(e.num), e.finish === "nonfoil" ? "normal" : e.finish, e.rarity, e.qty, q(binderName(e.binder)), e.id, priceOf(e, e.finish) ?? "", e.cond || "NM", e.lang || "en", e.paid ?? "", iso(e.added), iso(e.scanned), iso(e.firstScanned)].join(","));
+    const lines = Object.values(S.coll).map(e => [q(e.name), q(e.set), q(e.setName), q(e.num), e.finish === "nonfoil" ? "normal" : e.finish, e.rarity, e.qty, q(binderName(e.binder)), e.id, priceOf(e, e.finish) ?? "", e.cond || "NM", e.lang || "en", e.paid ?? "", iso(e.added), iso(e.scanned), iso(e.firstScanned), q(csvBasis(entryPrice(e)))].join(","));
     download(`deckhand-collection-${stamp}.csv`, [head, ...lines].join("\n"), "text/csv");
   };
   // ManaBox's own CSV layout, so the file can go back into ManaBox (or anything that reads its exports)
@@ -4012,7 +4058,7 @@ function drawStaples() {
     ${shown.length ? `<div class="list">${shown.map(({ c, rank, own, m }) => `<div class="item">
       <img loading="lazy" src="${esc(c.img)}" alt="">
       <button class="tap" data-open="${esc(c.id)}"><div class="name"><span class="muted num">${rank}.</span> ${esc(c.name)}</div>
-        <div class="meta"><span>${pips(c.mana)}</span><span>${setIcon(c.set, c.rarity)}</span><span class="num">${money(c.rise ? c.rise.now : priceOf(c))}${c.rise && c.rise.foil ? " foil" : ""}</span>${c.rise ? `<span class="${c.rise.now >= c.rise.then ? "up" : "down"} num">${signed(c.rise.now - c.rise.then)} (${c.rise.now >= c.rise.then ? "+" : "−"}${Math.abs(Math.round((c.rise.now / c.rise.then - 1) * 100))}%) in 30 days</span>` : ""}${own ? `<span class="chip ok">Have ${own}</span>` : ""}${deckChips(uses[c.name], 1)}</div></button>
+        <div class="meta"><span>${pips(c.mana)}</span><span>${setIcon(c.set, c.rarity)}</span><span class="num">${money(c.rise ? c.rise.now : quotePrice(c).v)}${c.rise && c.rise.foil ? " foil" : ""}</span>${c.rise ? `<span class="${c.rise.now >= c.rise.then ? "up" : "down"} num">${signed(c.rise.now - c.rise.then)} (${c.rise.now >= c.rise.then ? "+" : "−"}${Math.abs(Math.round((c.rise.now / c.rise.then - 1) * 100))}%) in 30 days</span>` : ""}${own ? `<span class="chip ok">Have ${own}</span>` : ""}${deckChips(uses[c.name], 1)}</div></button>
       <div class="right"><span class="marks">${["have", "want", "need"].map(k => `<button data-mk="${k}" data-id="${esc(c.id)}" aria-pressed="${m && m.s === k}" class="${k}">${k[0].toUpperCase() + k.slice(1)}</button>`).join("")}</span></div></div>`).join("")}</div>`
       : `<p class="muted">${isMove(stp.rank) && !all.length ? (got.length ? `Nothing ${stp.rank} matches these filters.` : `No price ${stp.rank === "falling" ? "drops" : "rises"} to show yet for this set.`) : "Nothing here yet."}${stp.show === "want" || stp.show === "need" ? " Mark cards with Want or Need to list them." : ""}</p>`}
     ${stp.show === "all" && all.length > stp.n ? `<button class="btn" id="stMore">Show 30 more</button>` : ""}`;
@@ -4222,7 +4268,7 @@ function drawList(v, L) {
           <div class="name" style="font-weight:700;font-size:18px">${esc(c.name)}</div>
           <div class="small muted">${setIcon(c.set, c.rarity)} ${esc(c.setName || "")} · ${esc(c.set.toUpperCase())} #${esc(c.num)}</div>
           ${it.guess ? `<span class="small gold">Closest match to “${esc(it.name)}”: check it's right.</span>` : ""}
-          <div class="row wrap" style="gap:6px"><span class="num" title="TCGplayer market price">${money(priceOf(c, it.finish))}</span>${tagChips(c, it.finish)}</div>
+          <div class="row wrap" style="gap:6px"><span class="num" title="TCGplayer market price">${priceHTML(quotePrice(c, it.finish))}</span>${tagChips(c, it.finish)}</div>
           ${L.paid && it.st !== "added" ? `<label class="small row" style="gap:6px">Paid each $<input type="number" id="lPaid" min="0" step="0.01" inputmode="decimal" style="width:90px" value="${listPaid(L, it) != null ? listPaid(L, it).toFixed(2) : ""}" placeholder="—"></label>` : L.paid && listPaid(L, it) != null ? `<span class="small">Paid ${money(listPaid(L, it))} each</span>` : ""}
           ${c.finishes.length > 1 ? `<span class="seg" id="lFin">${c.finishes.map(f => `<button data-f="${esc(f)}" aria-pressed="${f === it.finish}">${f === "nonfoil" ? "Normal" : esc(f[0].toUpperCase() + f.slice(1))}</button>`).join("")}</span>` : ""}
           <button class="btn sm" id="lPrints" style="align-self:flex-start">Other printings</button>
@@ -4237,7 +4283,7 @@ function drawList(v, L) {
     <h2 class="sec">On this list</h2>
     <div class="list">${items.map((x, i) => `<button class="item tap ${i === lv.idx ? "picked" : ""}" data-li="${i}" style="text-align:left;width:100%;border-left:0;border-right:0;border-bottom:0;background:none;font:inherit;color:inherit">
       ${x.card ? `<img loading="lazy" src="${esc(x.card.img)}" alt="">` : `<img alt="">`}<div style="min-width:0"><div class="name">${x.qty}× ${esc(x.card ? x.card.name : x.name)}</div>
-      <div class="meta small">${x.card ? `<span>${esc(x.card.set.toUpperCase())} #${esc(x.card.num)}${x.finish !== "nonfoil" ? " · " + esc(x.finish) : ""}</span><span class="num">${money(priceOf(x.card, x.finish))}</span>` : `<span class="muted">“${esc(x.line)}”</span>`}</div></div>
+      <div class="meta small">${x.card ? `<span>${esc(x.card.set.toUpperCase())} #${esc(x.card.num)}${x.finish !== "nonfoil" ? " · " + esc(x.finish) : ""}</span><span class="num">${priceHTML(quotePrice(x.card, x.finish))}</span>` : `<span class="muted">“${esc(x.line)}”</span>`}</div></div>
       <div class="right">${stLabel(x)}</div></button>`).join("")}</div>
     <details class="box"><summary class="small">List options</summary><div class="stack" style="gap:8px;margin-top:8px">
       <div class="row"><input type="text" id="lRen" class="grow" value="${esc(L.name)}" maxlength="60"><button class="btn sm" id="lRenGo">Rename</button></div>
@@ -4261,7 +4307,7 @@ function drawList(v, L) {
     $("#lDec").onclick = () => { if (it.st === "added") return; it.qty = Math.max(1, it.qty - 1); redraw(); };
     const pd = $("#lPaid"); if (pd) pd.onchange = () => { const x = parseFloat(pd.value); if (pd.value === "") { delete it.price; } else if (isFinite(x) && x >= 0) { it.price = L.perLine ? x * (it.qty0 || it.qty) : x; } touchList(L); };
     const paidX = x => { const pp = listPaid(L, x); return pp != null ? { paid: pp } : {}; };
-    const ad = $("#lAdd"); if (ad) ad.onclick = () => { const b = $("#lBin").value; addToColl(it.card, it.finish, it.qty, b, true, paidX(it)); if (!isWish(b)) cardSound(priceSound(priceOf(it.card, it.finish))); it.st = "added"; it.binder = b; it.at = Date.now();
+    const ad = $("#lAdd"); if (ad) ad.onclick = () => { const b = $("#lBin").value; addToColl(it.card, it.finish, it.qty, b, true, paidX(it)); if (!isWish(b)) cardSound(priceSound(quotePrice(it.card, it.finish).v)); it.st = "added"; it.binder = b; it.at = Date.now();
       toast(`Added ${it.qty} ${it.card.name} to ${binderName(b)}${tagWords(it.card, it.finish) ? " · " + tagWords(it.card, it.finish) : ""}`); next(); redraw(); };
     const sk = $("#lSkip"); if (sk) sk.onclick = () => { it.st = "skipped"; next(); redraw(); };
     const un = $("#lUndo"); if (un) un.onclick = () => { addToColl(it.card, it.finish, -it.qty, it.binder || $("#lBin").value, true); it.st = "todo"; delete it.binder; toast("Taken back out"); redraw(); };
@@ -4558,7 +4604,7 @@ function ownedPrintings() {
 function quickAdd(c) {
   const own = ownedPrintings()[c.id], e = own && own.last, card = isSlim(c) ? c : slim(c);
   const fin = e ? e.finish : (card.finishes || ["nonfoil"])[0], bin = e ? e.binder : isTokenCard(card) ? tokensBinder() : defaultBinder(), cond = e && e.cond;
-  addToColl(card, fin, 1, bin, false, { cond }); cardSound(priceSound(priceOf(card, fin)));
+  addToColl(card, fin, 1, bin, false, { cond }); cardSound(priceSound(quotePrice(card, fin).v));
   toast(`Added 1 ${card.name} (${card.set.toUpperCase()} #${card.num}${fin !== "nonfoil" ? ", " + fin : ""}) to ${binderName(bin)}. You have ${ownedPrintings()[card.id].qty}.`, { label: "Undo", fn: () => { addToColl(card, fin, -1, bin, false, { cond }); drawResults(); } });
   drawResults();
 }
@@ -4571,7 +4617,7 @@ function drawResults() {
   const mine = ownedPrintings();
   el.innerHTML = `${picked ? `<p class="small muted" style="margin:0 0 6px">Printings of <b>${esc(picked)}</b></p>` : ""}<div class="grid sres-big">${sv.results.map((c, i) => { const own = mine[c.id]; return `<div class="tile ${own ? "owned" : ""}"><button data-i="${i}" aria-label="${esc(c.name)}, ${esc(c.set_name)} #${esc(c.collector_number)}${own ? `, you own ${own.qty}` : ""}">
       ${imgOf(c) ? `<img loading="lazy" src="${esc(imgOf(c, "normal"))}" alt="">` : `<span class="fallback">${esc(c.name)}</span>`}
-      ${priceOf(c) != null ? `<span class="pr num">${money(priceOf(c))}</span>` : ""}${(t => t ? `<span class="tg tg-${t.k}" title="${esc(t.tip)}">${esc(t.label)}</span>` : "")(cardTags(c)[0])}</button>
+      ${(r => r.v != null ? `<span class="pr num">${priceHTML(r)}</span>` : "")(quotePrice(c))}${(t => t ? `<span class="tg tg-${t.k}" title="${esc(t.tip)}">${esc(t.label)}</span>` : "")(cardTags(c)[0])}</button>
       ${own ? `<span class="ownq num">×${own.qty}</span>` : ""}
       <button class="qadd" data-qa="${i}" aria-label="Quick add one ${esc(c.name)} (${esc(c.set.toUpperCase())} #${esc(c.collector_number)})" title="${own ? "Add another copy like yours" : "Add one to your collection"}">+</button>
       <span class="cap num">${setIcon(c.set, c.rarity)} ${esc(c.set.toUpperCase())} #${esc(c.collector_number)}</span></div>`; }).join("")}</div>
@@ -4673,8 +4719,8 @@ function openCard(card, finish, binder, ctx) {
       <div class="oracle" style="margin-top:10px">${esc(text)}</div>
       ${legal ? `<div class="chips" style="margin-top:8px">${legal}</div>` : ""}
       <div class="prices" style="margin-top:10px">
-        <div><span class="label">Normal</span><b class="num">${money(p.usd)}</b></div><div><span class="label">Foil</span><b class="num">${money(p.usd_foil)}</b></div>
-        <div><span class="label">Etched</span><b class="num">${money(p.usd_etched)}</b></div><div><span class="label">EUR</span><b class="num">${p.eur ? "€" + p.eur : "—"}</b></div></div>
+        <div><span class="label">Normal</span><b class="num">${money(validPrice(p.usd))}</b></div><div><span class="label">Foil</span><b class="num">${money(validPrice(p.usd_foil))}</b></div>
+        <div><span class="label">Etched</span><b class="num">${money(validPrice(p.usd_etched))}</b></div><div><span class="label">EUR</span><b class="num">${p.eur ? "€" + p.eur : "—"}</b></div></div>
       <div class="box stack" id="rrBox" style="margin-top:10px;gap:4px"></div>
       <div class="box stack" id="phBox" style="margin-top:10px;gap:6px${phHTML === null ? ";display:none" : ""}">${phHTML || `<span class="small muted">Loading price history…</span>`}</div>
       ${hist.length >= 2 ? `<div class="box" id="phLocal" style="margin-top:10px${phHTML ? ";display:none" : ""}"><div class="kv"><span class="label">Your price history</span><span class="small muted num">${dayStr(hist[0][0])} → ${dayStr(hist.at(-1)[0])}</span></div>
@@ -4686,7 +4732,7 @@ function openCard(card, finish, binder, ctx) {
             ${uses.length ? `<div class="chips">${uses.map(u => { const sd = sideIn(u.id, s.name); return `<button class="chip deck" data-deck="${esc(u.id)}" title="Open the deck ${esc(u.name)}">${esc(u.name)} ×${u.qty}${sd ? ` <span class="muted">(${sd === u.qty ? "sideboard" : sd + " in sideboard"})</span>` : ""} ›</button>`; }).join("")}</div>` : `<span class="small muted">Not currently used in any decks.</span>`}</div>` : ""}`; })()}
         ${owned.map(([k, e], i) => `<div class="own ${editing === k ? "open" : ""} ${e.id === s.id && e.finish === fin && e.binder === bsel ? "picked" : ""}" data-ok="${esc(k)}">
           <div class="kv"><span class="grow">${e.qty}× ${setIcon(e.set, e.rarity)} ${esc(e.set.toUpperCase())} #${esc(e.num)}${e.finish !== "nonfoil" ? ` <span class="chip foil">${esc(e.finish)}</span>` : ""} ${e.cond && e.cond !== "NM" ? `<span class="chip warn" title="${esc((CONDS.find(c => c[0] === e.cond) || [])[1] || "")}">${esc(e.cond)}</span>` : ""}${e.lang && e.lang !== "en" ? `<span class="chip">${esc(e.lang.toUpperCase())}</span>` : ""} <span class="chip">${esc(binderName(e.binder))}</span>
-            ${e.paid != null ? (() => { const now = priceOf(e, e.finish), d = now != null ? now - e.paid : null; return `<span class="small" style="display:block">Paid ${money(e.paid)} each${d != null ? ` · now ${money(now)} <span class="${d >= 0 ? "up" : "down"}">${signed(d)}</span>` : ""}</span>`; })() : ""}
+            ${e.paid != null ? (() => { const now = entryPrice(e).v, d = now != null ? now - e.paid : null; return `<span class="small" style="display:block">Paid ${money(e.paid)} each${d != null ? ` · now ${money(now)} <span class="${d >= 0 ? "up" : "down"}">${signed(d)}</span>` : ""}</span>`; })() : ""}
             ${e.scanned ? `<span class="small muted" style="display:block">Last scanned ${esc(scanWhen(e.scanned))}${e.firstScanned && !sameDay(new Date(e.firstScanned), new Date(e.scanned)) ? ` · first ${esc(dayLabel(e.firstScanned))}` : ""}${e.scans > 1 ? ` · ${e.scans} scans` : ""}</span>` : e.added ? `<span class="small muted" style="display:block">Added ${esc(scanWhen(e.added))}</span>` : ""}</span>
             <span class="stepper sm"><button data-odec="${esc(k)}" aria-label="Remove one ${esc(e.set.toUpperCase())} #${esc(e.num)} from ${esc(binderName(e.binder))}">−</button><span class="num">${e.qty}</span><button data-oinc="${esc(k)}" aria-label="Add one more ${esc(e.set.toUpperCase())} #${esc(e.num)} to ${esc(binderName(e.binder))}">+</button></span>
             <button class="btn sm" data-edit="${esc(k)}">${editing === k ? "Done" : "Edit"}</button></div>
@@ -4763,7 +4809,7 @@ function openCard(card, finish, binder, ctx) {
     });
     const ownStep = (k, n) => { const e = S.coll[k]; if (!e) return; const last = n < 0 && e.qty <= 1, snap = Object.assign({}, e);
       // the same copy: its condition is part of which copy it is
-      addToColl(e, e.finish, n, e.binder, false, { cond: e.cond }); if (n > 0 && !isWish(e.binder)) cardSound(priceSound(priceOf(e, e.finish))); draw();
+      addToColl(e, e.finish, n, e.binder, false, { cond: e.cond }); if (n > 0 && !isWish(e.binder)) cardSound(priceSound(quotePrice(e, e.finish).v)); draw();
       toast(`${n > 0 ? "Added" : "Removed"} 1 ${e.name} (${e.set.toUpperCase()} #${e.num}) ${n > 0 ? "to" : "from"} ${binderName(e.binder)}`, last ? { label: "Undo", fn: () => { addToColl(snap, snap.finish, 1, snap.binder, false, { cond: snap.cond, paid: snap.paid }); draw(); } } : undefined); };
     body.querySelectorAll("[data-oinc]").forEach(b => b.onclick = ev => { ev.stopPropagation(); ownStep(b.dataset.oinc, 1); });
     body.querySelectorAll("[data-odec]").forEach(b => b.onclick = ev => { ev.stopPropagation(); ownStep(b.dataset.odec, -1); });
@@ -4782,7 +4828,7 @@ function openCard(card, finish, binder, ctx) {
     // from a deck: the printing you choose, or add to your collection, becomes the one the deck uses (its art in the deck list)
     // (one copy in the deck only: with several, e.g. basic lands in different arts, the deck box below offers "Add … to this deck" or "Change printing")
     const useInDeck = (card, quiet) => { if (!(ctx && ctx.deck && ctx.deck.cards[ctx.key]) || ctx.deck.cards[ctx.key].id === card.id || ctx.deck.cards[ctx.key].qty > 1) return; ctx.key = setDeckPrinting(ctx.deck, ctx.key, card); rememberPrinting(card); if (!quiet) toast(`${ctx.deck.name} now uses ${(card.set || "").toUpperCase()} #${card.collector_number || card.num}`); };
-    const bump = n => { if (n > 0) useInDeck(full && full.id === s.id ? full : s, true); addToColl(s, fin, n, bsel); if (n > 0 && !isWish(bsel)) cardSound(priceSound(priceOf(full || s, fin))); draw(); toast(`${n > 0 ? "Added" : "Removed"} ${Math.abs(n)} ${s.name} ${n > 0 ? "to" : "from"} ${S.binders[bsel].name}${n > 0 && tagWords(full || s, fin) ? " · " + tagWords(full || s, fin) : ""}`); };
+    const bump = n => { if (n > 0) useInDeck(full && full.id === s.id ? full : s, true); addToColl(s, fin, n, bsel); if (n > 0 && !isWish(bsel)) cardSound(priceSound(quotePrice(full || s, fin).v)); draw(); toast(`${n > 0 ? "Added" : "Removed"} ${Math.abs(n)} ${s.name} ${n > 0 ? "to" : "from"} ${S.binders[bsel].name}${n > 0 && tagWords(full || s, fin) ? " · " + tagWords(full || s, fin) : ""}`); };
     // the add controls stay where they are, under the printing you're choosing (you asked for them not to move)
     $("#cPlus").onclick = () => bump(addQty); $("#cMinus").onclick = () => bump(-1);
     $("#qInc").onclick = () => { addQty = Math.min(99, addQty + 1); draw(); }; $("#qDec").onclick = () => { addQty = Math.max(1, addQty - 1); draw(); };
@@ -4876,12 +4922,12 @@ async function showPrints(s, onPick, into) {
     let list = r.data || [], next = r.has_more ? r.next_page : null, q = "";
     const ownedIds = {}; for (const e of Object.values(S.coll)) if (!isWish(e.binder)) ownedIds[e.id] = (ownedIds[e.id] || 0) + e.qty;
     const tile = (c, i) => {
-      const nf = priceOf({ prices: c.prices }, "nonfoil"), fo = c.prices && c.prices.usd_foil != null ? parseFloat(c.prices.usd_foil) : null;
+      const nf = validPrice((c.prices || {}).usd), fo = validPrice((c.prices || {}).usd_foil);
       return `<button data-i="${i}" aria-pressed="${c.id === s.id}" title="${esc(c.set_name)} #${esc(c.collector_number)}">
         <img loading="lazy" src="${esc(imgOf(c))}" alt="">${ownedIds[c.id] ? `<span class="chip ok owned">you own ${ownedIds[c.id]}</span>` : ""}
         <span class="pl1">${setIcon(c.set, c.rarity)}<b>${esc(c.set.toUpperCase())}</b><span class="num">#${esc(c.collector_number)}</span></span>
         <span class="pl2">${esc(c.set_name)}</span>
-        <span class="pl3 num">${esc((c.released_at || "").slice(0, 4))} · ${c.prices && c.prices.usd != null ? money(nf) : fo != null ? money(fo) + " foil" : "—"}${c.prices && c.prices.usd != null && fo != null ? ` · <span class="gold">F ${money(fo)}</span>` : ""}</span>
+        <span class="pl3 num">${esc((c.released_at || "").slice(0, 4))} · ${nf != null ? money(nf) : fo != null ? money(fo) + " foil" : "—"}${nf != null && fo != null ? ` · <span class="gold">F ${money(fo)}</span>` : ""}</span>
         ${c.lang && c.lang !== "en" ? `<span class="chip">${esc(c.lang.toUpperCase())}</span>` : ""}${(c.frame_effects || []).includes("showcase") ? `<span class="chip">showcase</span>` : c.border_color === "borderless" ? `<span class="chip">borderless</span>` : c.full_art ? `<span class="chip">full art</span>` : ""}
       </button>`;
     };
@@ -5006,11 +5052,11 @@ function drawSession() {
   const list = sc.items.slice().reverse();
   if (!list.length) { el.innerHTML = `<p class="small muted" style="margin:0">Scanned cards appear here as you go. Keep scanning; choose what to add afterwards.</p>`; return; }
   const review = sc.items.filter(i => i.state === "review"), nReview = review.reduce((a, x) => a + x.qty, 0);
-  const val = review.reduce((a, x) => a + (priceOf(x.card, x.finish) || 0) * x.qty, 0);
+  const val = review.reduce((a, x) => a + (quotePrice(x.card, x.finish).v || 0) * x.qty, 0);
   const row = it => {
     const c = it.card, pic = c ? `<img src="${esc(c.img)}" alt="">` : /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(it.thumb || "") ? `<img src="${esc(it.thumb)}" alt="Picture of the scanned card">` : `<img alt="">`;
     const fin = c && c.finishes.length > 1 && it.state === "review" ? `<button class="chip ${it.finish !== "nonfoil" ? "foil" : ""}" data-fin="${esc(it.id)}">${it.finish === "nonfoil" ? "normal" : it.finish} ▾</button>` : it.finish !== "nonfoil" ? `<span class="chip foil">${esc(it.finish)}</span>` : "";
-    const meta = c ? `<div class="meta"><span>${setIcon(c.set, c.rarity)} ${esc(c.set.toUpperCase())} #${esc(c.num)}</span>${fin}<span class="num">${money(priceOf(c, it.finish))}</span>${tagChips(c, it.finish)}<span class="num">${esc(clock(it.at))}</span></div>` : "";
+    const meta = c ? `<div class="meta"><span>${setIcon(c.set, c.rarity)} ${esc(c.set.toUpperCase())} #${esc(c.num)}</span>${fin}<span class="num">${priceHTML(quotePrice(c, it.finish))}</span>${tagChips(c, it.finish)}<span class="num">${esc(clock(it.at))}</span></div>` : "";
     if (it.state === "review") return `<div class="item">${pic}<button class="tap" data-pr="${esc(it.id)}"><div class="name">${esc(c.name)}</div>${meta}<div class="small ${it.exact ? "up" : it.conf === "medium" ? "gold" : "muted"}">${it.exact ? "Exact printing" : it.conf === "medium" ? "Likely match: please check" : "Name read clearly · tap to check the printing"}</div></button>
       <div class="right"><span class="stepper"><button data-dec="${esc(it.id)}" aria-label="One fewer">−</button><span class="num">${it.qty}</span><button data-inc="${esc(it.id)}" aria-label="One more">+</button></span>
       <span class="row" style="gap:4px"><button class="btn sm primary" data-add="${esc(it.id)}">Add</button><button class="btn sm ghost" data-skip="${esc(it.id)}">Skip</button></span></div></div>`;
@@ -5075,12 +5121,12 @@ const DECK_SORTS = {
   color: ["Color", (a, b) => colorKey(a) - colorKey(b) || a.cmc - b.cmc || byName_(a, b)],
   rarity: ["Rarity", (a, b) => (RAR_RANK[b.rarity] || 0) - (RAR_RANK[a.rarity] || 0) || byName_(a, b)],
 };
-const deckPrice = c => { const p = c.prices || {}, v = parseFloat(p.usd ?? p.usd_foil ?? p.usd_etched); return isNaN(v) ? null : v; };
+const deckPrice = c => quotePrice(c, c.finish || "nonfoil").v;
 const deckSortKey = () => DECK_SORTS[S.meta.deckSort] ? S.meta.deckSort : "cmc";
 const scanRules = () => ((S.settings && S.settings.scanRules) || []).filter(r => r && S.binders[r.binder]);
 function scanRuleMatch(r, card, finish) {
   if (r.rar && (RAR_RANK[card.rarity] || 0) < RAR_RANK[r.rar]) return false;
-  if (r.min != null) { const p = priceOf(card, finish); if (p == null || p < r.min) return false; }
+  if (r.min != null) { const p = quotePrice(card, finish).v; if (p == null || p < r.min) return false; }
   if (r.foil && finish === "nonfoil") return false;
   if (r.tag && !hasTag(card, finish, r.tag)) return false;
   return true;
@@ -5671,7 +5717,7 @@ const SOUNDS = {
 const SOUND_TIERS = [[100, "jackpot", "$100 and up"], [20, "pricey", "$20–100"], [5, "moderate", "$5–20"], [1, "less", "$1–5"], [-Infinity, "cheap", "under $1, or no price"]];
 const SOUND_NAMES = { check: "Check this one (not sure which card)", miss: "Couldn't find it" };
 const priceSound = p => SOUND_TIERS.find(t => (p ?? 0) >= t[0])[1];
-const itemSound = it => !it ? null : it.state === "failed" ? "miss" : it.state === "pick" || it.conf === "medium" ? "check" : priceSound(priceOf(it.card, it.finish));
+const itemSound = it => !it ? null : it.state === "failed" ? "miss" : it.state === "pick" || it.conf === "medium" ? "check" : priceSound(quotePrice(it.card, it.finish).v);
 // volume per sound, measured so each one peaks at about the same loudness (one-note-at-a-time tunes need more)
 const SOUND_LEVEL = { cheap: 1.2, less: 1.2, moderate: 1.15, pricey: 1.14, jackpot: 2.2, check: 1.12, miss: 0.9 };
 const soundsOn = () => S.meta.cardSounds !== false;
@@ -6043,8 +6089,8 @@ function tradeAddGet(s, fin) {
 }
 function tradeTotals() {
   S.trade.give = S.trade.give.filter(g => S.coll[g.key]);
-  const give = S.trade.give.reduce((a, g) => { const e = S.coll[g.key]; return a + (priceOf(e, e.finish) || 0) * g.qty; }, 0);
-  const get = S.trade.get.reduce((a, g) => a + (priceOf(g.card, g.finish) || 0) * g.qty, 0);
+  const give = S.trade.give.reduce((a, g) => { const e = S.coll[g.key]; return a + (e ? ownedPrice(e).v || 0 : 0) * g.qty; }, 0);
+  const get = S.trade.get.reduce((a, g) => a + (quotePrice(g.card, g.finish).v || 0) * g.qty, 0);
   return { give, get };
 }
 /* Sell list: cards from your collection you'd sell or trade in, priced three ways: TCGplayer market (what they've
@@ -6069,7 +6115,7 @@ function sellLoad() {
 }
 function sellQuote(x) {
   const e = S.coll[x.key], foil = e.finish !== "nonfoil", m = sellQ.mp[e.id], c = sellQ.ck[e.id];
-  const tcg = priceOf(e, e.finish), mp = m ? (foil ? (e.finish === "etched" ? m.etched ?? m.foil : m.foil) : m.low) : null;
+  const tcg = ownedPrice(e).v, mp = m ? (foil ? (e.finish === "etched" ? m.etched ?? m.foil : m.foil) : m.low) : null;
   const ckBuy = c ? (foil ? c.buyFoil : c.buy) : null, want = c ? (foil ? c.wantFoil : c.want) : 0;
   return { e, tcg, mp, mpUrl: m && m.url, ck: ckBuy, want, ckN: ckBuy != null ? Math.min(x.qty, want) : 0, ckUrl: c && c.url, mpKnown: e.id in sellQ.mp, ckKnown: e.id in sellQ.ck };
 }
@@ -6141,15 +6187,15 @@ function renderTrade() {
     <h2 class="sec">You give</h2>
     <div class="ac"><input type="search" id="tgq" placeholder="Pick from your collection" autocomplete="off"><ul id="tgl" hidden></ul></div>
     ${S.trade.give.length ? `<div class="list" id="tGive">${S.trade.give.map((g, i) => { const e = S.coll[g.key]; return `<div class="item" data-i="${i}"><img src="${esc(e.img)}" alt="">
-      <div style="min-width:0"><div class="name">${esc(e.name)}</div><div class="meta"><span>${esc(e.set.toUpperCase())} #${esc(e.num)}</span>${e.finish !== "nonfoil" ? `<span class="chip foil">${esc(e.finish)}</span>` : ""}<span class="num">${money(priceOf(e, e.finish))} ea · you have ${e.qty}</span></div></div>
-      <div class="right"><span class="num price">${money((priceOf(e, e.finish) || 0) * g.qty)}</span><span class="stepper"><button data-d="-1" aria-label="Remove one">−</button><span class="num">${g.qty}</span><button data-d="1" aria-label="Add one">+</button></span></div></div>`; }).join("")}</div>`
+      <div style="min-width:0"><div class="name">${esc(e.name)}</div><div class="meta"><span>${esc(e.set.toUpperCase())} #${esc(e.num)}</span>${e.finish !== "nonfoil" ? `<span class="chip foil">${esc(e.finish)}</span>` : ""}<span class="num">${priceHTML(ownedPrice(e))} ea · you have ${e.qty}</span></div></div>
+      <div class="right"><span class="num price">${priceHTML(ownedPrice(e), g.qty)}</span><span class="stepper"><button data-d="-1" aria-label="Remove one">−</button><span class="num">${g.qty}</span><button data-d="1" aria-label="Add one">+</button></span></div></div>`; }).join("")}</div>`
       : `<p class="small muted" style="margin:0">Type a name to pick cards you own.</p>`}
 
     <h2 class="sec">You get</h2>
     <div class="ac"><input type="search" id="tsq" placeholder="Start typing any card name" autocomplete="off" autocapitalize="off" spellcheck="false"><ul id="tsl" hidden></ul></div>
     ${S.trade.get.length ? `<div class="list" id="tGet">${S.trade.get.map((g, i) => `<div class="item" data-i="${i}"><img src="${esc(g.card.img)}" alt="">
-      <div style="min-width:0"><button class="tap name" data-pr>${esc(g.card.name)}</button><div class="meta"><button class="tap" data-pr style="width:auto">${esc(g.card.set.toUpperCase())} #${esc(g.card.num)} ▾</button>${fins(g.card, g.finish)}<span class="num">${money(priceOf(g.card, g.finish))} ea</span></div></div>
-      <div class="right"><span class="num price">${money((priceOf(g.card, g.finish) || 0) * g.qty)}</span><span class="stepper"><button data-d="-1" aria-label="Remove one">−</button><span class="num">${g.qty}</span><button data-d="1" aria-label="Add one">+</button></span></div></div>`).join("")}</div>`
+      <div style="min-width:0"><button class="tap name" data-pr>${esc(g.card.name)}</button><div class="meta"><button class="tap" data-pr style="width:auto">${esc(g.card.set.toUpperCase())} #${esc(g.card.num)} ▾</button>${fins(g.card, g.finish)}<span class="num">${priceHTML(quotePrice(g.card, g.finish))} ea</span></div></div>
+      <div class="right"><span class="num price">${priceHTML(quotePrice(g.card, g.finish), g.qty)}</span><span class="stepper"><button data-d="-1" aria-label="Remove one">−</button><span class="num">${g.qty}</span><button data-d="1" aria-label="Add one">+</button></span></div></div>`).join("")}</div>`
       : `<p class="small muted" style="margin:0">Add the cards your friend is offering.</p>`}
 
     ${S.trade.give.length || S.trade.get.length ? `<div class="box">
@@ -6163,7 +6209,7 @@ function renderTrade() {
   gq.oninput = () => {
     const q = norm(gq.value.trim()); if (q.length < 1) { gl.hidden = true; return; }
     const hits = Object.entries(S.coll).filter(([, e]) => !isWish(e.binder) && norm(e.name).includes(q)).slice(0, 10);
-    gl.innerHTML = hits.map(([k, e]) => `<li><button type="button" data-k="${esc(k)}"><span>${hilite(e.name, gq.value)} <span class="muted small">${esc(e.set.toUpperCase())}${e.finish !== "nonfoil" ? " " + e.finish : ""}</span></span><span class="num small">${e.qty}× ${money(priceOf(e, e.finish))}</span></button></li>`).join("") || `<li class="small muted" style="padding:10px">You don't own a card with that name.</li>`;
+    gl.innerHTML = hits.map(([k, e]) => `<li><button type="button" data-k="${esc(k)}"><span>${hilite(e.name, gq.value)} <span class="muted small">${esc(e.set.toUpperCase())}${e.finish !== "nonfoil" ? " " + e.finish : ""}</span></span><span class="num small">${e.qty}× ${priceHTML(ownedPrice(e))}</span></button></li>`).join("") || `<li class="small muted" style="padding:10px">You don't own a card with that name.</li>`;
     gl.hidden = false;
   };
   gq.addEventListener("blur", () => setTimeout(() => gl.hidden = true, 250));
@@ -6301,15 +6347,21 @@ async function svcIdle() { while (svcFlushT || svcBusy || svcWant.size) await (s
 // pending or a failed lookup isn't recorded that day (rather than a number that's too low); the next update tries again.
 async function recordDeckHistory() {
   const decks = () => Object.values(S.decks).filter(d => Object.keys(d.cards).length);
-  for (let i = 0; i < 5 && decks().some(d => deckValue(d).n.pending); i++) await svcIdle();
+  for (let i = 0; i < 5 && (decks().some(d => deckValue(d).n.pending) || collTotals("all").n.pending); i++) await svcIdle();
   const day = today(), skipped = []; let wrote = 0;
   for (const d of decks()) {
     const v = deckValue(d); if (!v.history.record) { skipped.push(`${d.name}: ${v.history.why}`); continue; }
     const h = d.vh = Array.isArray(d.vh) ? d.vh : [], last = h[h.length - 1];
     if (last && last[0] === day) last[1] = v.history.value; else h.push([day, v.history.value]); if (h.length > 365) h.splice(0, h.length - 365); wrote++;
   }
+  const decksWrote = wrote;
+  // the collection's value for today (owned copies plus sealed products): also only once nothing is pending or failed
+  const ct = collTotals("all");
+  if (ct.complete) { const v = Math.round((ct.value + sealedTotals().value) * 100) / 100, last = S.hist[S.hist.length - 1];
+    if (last && last.d === day) last.v = v; else S.hist.push({ d: day, v }); if (S.hist.length > 365) S.hist.splice(0, S.hist.length - 365); wrote++; }
+  else skipped.push(`Collection: ${ct.n.pending ? ct.n.pending + " price(s) pending" : ct.n.failed + " lookup(s) failed"}`);
   if (wrote) save();
-  return { wrote, skipped };
+  return { wrote, decks: decksWrote, skipped };
 }
 // The overview under a deck in the decks list (drawn when it is opened): who leads it, what it is made of, how much of
 // it you own, and which cards are still missing. Reads the deck and the collection; changes nothing.
@@ -6541,7 +6593,7 @@ async function loadOwnedRecs(d, which) {
     if (d.format !== "casual" && c.leg && c.leg[d.format] && c.leg[d.format] !== "l") continue;                  // banned / not legal
     const st = stats.get(c.name), al = allocFor(c.name, d.id), roles = rolesOf(c);
     const r = { card: c, name: c.name, themed: !!(themeSet && themeSet.has(c.name)), num: st ? st.num ?? null : null, pot: st ? st.pot ?? null : null, incl: st && st.num != null && st.pot ? st.num / st.pot : null, syn: st ? st.syn ?? null : null, ranked: !!st,
-      own: al.own, free: shareCopies() ? al.own : al.free, roles, price: priceOf(c, c.finish),
+      own: al.own, free: shareCopies() ? al.own : al.free, roles, price: quotePrice(c, c.finish || "nonfoil").v,
       gap: roles.some(x => gaps.low.includes(x)), curveFit: typeOf(c.type) === "Land" ? 1 : 1 - Math.min(1, (curveN[Math.min(7, Math.floor(c.cmc || 0))] || 0) / 18) };
     // with statistics loaded, a card they don't mention counts as unplayed there (not as "unknown"), so it ranks below the ones they do
     const known = edh && !st ? Object.assign({}, r, { syn: -1, incl: 0 }) : r;
@@ -6585,7 +6637,7 @@ async function loadRecs(d, which) {
     if (d.format !== "casual" && c.leg && c.leg[d.format] && c.leg[d.format] !== "l" && !(c.basic)) continue;   // banned / not legal
     const st = stats.get(n) || {}, al = allocFor(n, d.id), roles = rolesOf(c);
     res.rows.push({ card: c, name: n, num: st.num ?? null, pot: st.pot ?? null, incl: st.num != null && st.pot ? st.num / st.pot : null, syn: st.syn ?? null,
-      own: al.own, free: shareCopies() ? al.own : al.free, roles, price: priceOf(c),
+      own: al.own, free: shareCopies() ? al.own : al.free, roles, price: quotePrice(c, c.finish || "nonfoil").v,
       gap: roles.some(r => gaps.low.includes(r)), curveFit: typeOf(c.type) === "Land" ? 1 : 1 - Math.min(1, (curveN[Math.min(7, Math.floor(c.cmc || 0))] || 0) / 18) });
     if (res.rows.length >= 50) break;
   }
@@ -8512,7 +8564,7 @@ function renderDeck_(d) {
       : al.other ? `<span class="chip ok" title="${esc(al.where.map(w => w.qty + " in " + w.name).join(", "))}">owned · also in ${al.where.length} other deck${al.where.length > 1 ? "s" : ""}</span>` : `<span class="chip ok">owned</span>`;
     return `
       <div class="item ${fl ? "flagged" : ""}"><img loading="lazy" src="${esc(c.img)}" alt=""><button class="tap" data-open="${esc(k)}"><div class="name">${esc(c.name)}</div>
-        <div class="meta"><span>${pips(c.mana)}</span><span class="small muted">${esc((c.set || "").toUpperCase())} #${esc(c.num || "")}</span>${ownChip}<span class="num">${money(priceOf(c))}</span>${fl ? fl.map(f => `<span class="chip warn">${esc(f)}</span>`).join("") : ""}</div></button>
+        <div class="meta"><span>${pips(c.mana)}</span><span class="small muted">${esc((c.set || "").toUpperCase())} #${esc(c.num || "")}</span>${ownChip}<span class="num">${priceHTML(quotePrice(c, c.finish || "nonfoil"))}</span>${fl ? fl.map(f => `<span class="chip warn">${esc(f)}</span>`).join("") : ""}</div></button>
         <div class="right"><span class="stepper"><button data-dec="${esc(k)}" aria-label="Remove one">−</button><span class="num">${c.qty}</span><button data-inc="${esc(k)}" aria-label="Add one">+</button></span></div></div>`; };
   // sections (Creatures, Instants…) fold away with a tap; remembered per deck on this device
   const folded = new Set((S.meta.deckFold || {})[d.id] || []);
@@ -8950,7 +9002,7 @@ async function fillReprint(box, card) {
 const SPEC_H = [[7, "1 week"], [30, "1 month"], [91, "3 months"], [182, "6 months"], [365, "1 year"]];
 const SPEC_DIR = { up: "Up", down: "Down", flat: "Flat" };
 const SPEC_BAND = 0.05;           // "up" = ended at least 5% higher; "down" = 5% lower; "flat" = within 5%
-const specPrice = x => priceOf(x.card, x.finish);
+const specPrice = x => exactPrice(x.card, x.finish);          // exact only: a watchlist tracks one printing and finish
 function specRecord(x) {        // one recorded price per day, from the price update
   const p = specPrice(x); if (p == null) return;
   const a = x.track = Array.isArray(x.track) ? x.track : [], d = today(), last = a[a.length - 1];
@@ -9072,7 +9124,7 @@ function specForm(card, fin) {
   const c = isSlim(card) ? card : slim(card); let finish = c.finishes.includes(fin) ? fin : c.finishes[0] || "nonfoil";
   openSheet(`<div id="spBody"></div>`, () => render());
   const draw = () => {
-    const now = priceOf(c, finish);
+    const now = exactPrice(c, finish);
     $("#spBody").innerHTML = `<h2>Watch ${esc(c.name)}</h2><div class="small muted">${esc(c.setName || "")} · ${esc(c.set.toUpperCase())} #${esc(c.num)}</div>
       <div class="stack" style="gap:10px;margin-top:10px">
         ${c.finishes.length > 1 ? `<span class="seg" id="spFin">${c.finishes.map(f => `<button data-f="${esc(f)}" aria-pressed="${f === finish}">${f === "nonfoil" ? "Normal" : esc(f[0].toUpperCase() + f.slice(1))}</button>`).join("")}</span>` : ""}
@@ -9096,7 +9148,7 @@ function specForm(card, fin) {
       if (!h || !h.h) return err.textContent = "Pick a time frame.";
       if (Number.isNaN(entry) || Number.isNaN(exit)) return err.textContent = "Prices must be numbers, like 4.50.";
       if (!why) return err.textContent = "Say why you're watching it: it's what makes the call worth looking back on.";
-      const at = Date.now(), id = uid(), start = priceOf(c, finish);
+      const at = Date.now(), id = uid(), start = exactPrice(c, finish);
       S.spec[id] = { id, card: c, finish, created: at, updated: at, status: "active", reason: why, notes: $("#spNote").value.trim() ? [{ at, text: $("#spNote").value.trim() }] : [],
         pred: Object.freeze({ dir: dir.d, days: +h.h, entry, exit, start, at }), track: [[today(), start]] };
       save(); sheetOnClose = null; closeSheet(); MKT.filter = "active"; go("market"); toast(`Watching ${c.name}: ${SPEC_DIR[dir.d].toLowerCase()} over ${SPEC_H.find(x => x[0] === +h.h)[1]}`);
@@ -9150,7 +9202,15 @@ function deckText(d) {
 /* Buy what's missing: the cards a deck needs that you don't have (the same count as "Not owned" on the deck),
    priced at the printing in the deck, with an optional search for each card's cheapest printing (Scryfall, TCGplayer
    market price). Copies as a TCGplayer Mass Entry list, or puts the cards on a wishlist. */
-const CHEAP = {};          // name -> { price, set, num, id } | null, for this session
+// A card's cheapest paper printing, from the shared lookup (the same answer the deck value and Upgrade use): undefined while it
+// hasn't been answered; else { price (null: none), set, num, id, foil (the cheapest is a foil: no regular price anywhere), failed }
+function cheapOf(name) {
+  const a = PRICESVC.get(String(name).toLowerCase()); if (!a || a.state === "pending") return undefined;
+  const r = replaceOf(a), f = r.from || {};
+  return { price: r.v, set: f.set || "", num: f.num || "", id: f.id || null, foil: r.how === "foil-replacement", failed: a.state === "failed", r };
+}
+let buyRedraw = null;                                           // the open Buy sheet, drawn again when lookups answer
+priceListeners.add(() => { if (buyRedraw && $("#buyBody")) buyRedraw(); });
 /* Mana Pool prices: a daily copy of Mana Pool's public price list, split into small files by Scryfall ID
    (tools/manapool-mirror.js, run by a GitHub Action; Mana Pool's own API can't be read from a website). */
 const MP = { base: "https://raw.githubusercontent.com/junkcase/Deckhand/data/manapool/", meta: null, shards: {}, err: "" };
@@ -9299,19 +9359,11 @@ function deckShortfall(d, side) {
   for (const c of Object.values(d.cards)) { if (c.side && !side) continue; (need[c.name] = need[c.name] || { q: 0, c, side: true }).q += c.qty; if (!c.side) need[c.name].side = false; }
   return Object.values(need).map(x => ({ c: x.c, side: x.side, q: Math.max(0, x.q - allocFor(x.c.name, d.id).usable) })).filter(x => x.q > 0).sort((a, b) => a.c.name.localeCompare(b.c.name));
 }
-async function findCheapest(name) {
-  if (name in CHEAP) return CHEAP[name];
-  try {
-    const r = await sf(`/cards/search?q=${encodeURIComponent(`!"${name.replace(/"/g, "")}" usd>0 game:paper`)}&unique=prints&order=usd&dir=asc`);
-    const c = (r.data || [])[0]; CHEAP[name] = c ? { price: priceOf(c, "nonfoil"), set: c.set, num: c.collector_number, setName: c.set_name, id: c.id } : null;
-  } catch (e) { if (e.status === 404) CHEAP[name] = null; else throw e; }
-  return CHEAP[name];
-}
 function buySheet(d) {
   const o = { side: true, basics: false, busy: false, done: 0, err: "", mp: {}, mpState: "loading", mpErr: "" };
   openSheet(`<div id="buyBody"></div>`, () => render());
   const loadMP = async () => {
-    const ids = deckShortfall(d, true).flatMap(x => [x.c.id, CHEAP[x.c.name] && CHEAP[x.c.name].id]).filter(id => id && !(id in o.mp));
+    const ids = deckShortfall(d, true).flatMap(x => [x.c.id, (cheapOf(x.c.name) || {}).id]).filter(id => id && !(id in o.mp));
     if (!ids.length) { if (o.mpState === "loading") o.mpState = "ok"; return; }
     try { const got = await mpPrices(ids); for (const id of ids) o.mp[id] = got[id] || null; o.mpState = "ok"; }
     catch (e) { o.mpState = "err"; o.mpErr = e.message; }
@@ -9321,11 +9373,14 @@ function buySheet(d) {
     const el = $("#buyBody"); if (!el) return;
     const hasSide = Object.values(d.cards).some(c => c.side);
     const all = deckShortfall(d, o.side), basics = all.filter(x => x.c.basic || /^Basic\b/.test(x.c.type || "")), list = o.basics ? all : all.filter(x => !basics.includes(x));
-    const n = list.reduce((a, x) => a + x.q, 0), atDeck = list.reduce((a, x) => a + (priceOf(x.c) || 0) * x.q, 0), noDeckPrice = list.filter(x => priceOf(x.c) == null).length;
-    const looked = list.filter(x => x.c.name in CHEAP), cheapTot = looked.reduce((a, x) => a + ((CHEAP[x.c.name] || {}).price ?? priceOf(x.c) ?? 0) * x.q, 0);
+    const dpOf = c => quotePrice(c, c.finish || "nonfoil").v;              // the printing in the deck, as a quote
+    const n = list.reduce((a, x) => a + x.q, 0), atDeck = list.reduce((a, x) => a + (dpOf(x.c) || 0) * x.q, 0), noDeckPrice = list.filter(x => dpOf(x.c) == null).length;
+    // cheapest printings: the lookup's total; cards with no price anywhere (or a failed lookup) are left out and counted, never $0
+    const looked = list.filter(x => cheapOf(x.c.name) !== undefined), cheapTot = looked.reduce((a, x) => a + (cheapOf(x.c.name).price || 0) * x.q, 0);
+    const cheapNone = looked.filter(x => cheapOf(x.c.name).price == null), cheapFoil = looked.filter(x => cheapOf(x.c.name).foil);
     const allLooked = list.length && looked.length === list.length;
     // Mana Pool: the printing in the deck, or the cheapest printing once it's been found if Mana Pool has it cheaper
-    const mpOf = x => { const a = mpPrice(o.mp[x.c.id]), ch = CHEAP[x.c.name], b = ch && ch.id ? mpPrice(o.mp[ch.id]) : null;
+    const mpOf = x => { const a = mpPrice(o.mp[x.c.id]), ch = cheapOf(x.c.name), b = ch && ch.id ? mpPrice(o.mp[ch.id]) : null;
       return a == null && b == null ? null : b != null && (a == null || b < a) ? { price: b, url: o.mp[ch.id].url, set: ch.set } : { price: a, url: o.mp[x.c.id].url, set: x.c.set }; };
     const mpRows = list.map(mpOf), mpTot = mpRows.reduce((a, m, i) => a + (m ? m.price * list[i].q : 0), 0), mpMissing = mpRows.filter(m => !m).length;
     const mpAsOf = MP.meta && MP.meta.as_of ? new Date(MP.meta.as_of) : null;
@@ -9335,27 +9390,28 @@ function buySheet(d) {
       ${!list.length ? `<p class="small">${all.length ? "Only basic lands are missing." : "You have every card in this deck."}</p>` : `
       <div class="summary"><div><span class="label">Cards to buy</span><b class="num">${n}</b></div>
         <div><span class="label">At these printings</span><b class="num gold">${money(atDeck)}</b>${noDeckPrice ? `<span class="small muted">${noDeckPrice} without a price</span>` : ""}</div>
-        <div><span class="label">Cheapest printings</span><b class="num ${allLooked ? "up" : "muted"}">${allLooked ? money(cheapTot) : looked.length ? "…" : "—"}</b>${allLooked && atDeck > cheapTot ? `<span class="small up">save ${money(atDeck - cheapTot)}</span>` : ""}</div></div>
+        <div><span class="label">Cheapest printings</span><b class="num ${allLooked && cheapNone.length < looked.length ? "up" : "muted"}">${allLooked ? (cheapNone.length < looked.length ? money(cheapTot) : "—") : looked.length ? "…" : "—"}</b>${allLooked && atDeck > cheapTot && !cheapNone.length ? `<span class="small up">save ${money(atDeck - cheapTot)}</span>` : ""}${allLooked && cheapNone.length ? `<span class="small muted">${cheapNone.length} without a price, not counted</span>` : ""}${allLooked && cheapFoil.length ? `<span class="small muted">${cheapFoil.length} only as foil</span>` : ""}</div></div>
       <div class="box" style="gap:2px;padding:8px 12px"><div class="kv"><span class="grow"><b>Mana Pool</b> <span class="small muted">lowest listing${mpAsOf ? `, prices from ${esc(mpAsOf.toLocaleDateString())}` : ""}</span></span>
         <b class="num ${o.mpState === "ok" && !mpMissing ? "gold" : ""}">${o.mpState === "loading" ? "…" : o.mpState === "err" ? "—" : money(mpTot)}</b></div>
         <span class="small muted">${o.mpState === "err" ? esc(o.mpErr) : o.mpState === "ok" && mpMissing ? `${mpMissing} card${mpMissing === 1 ? " isn't" : "s aren't"} listed on Mana Pool, so the total leaves ${mpMissing === 1 ? "it" : "them"} out.` : o.mpState === "ok" ? "Tap a Mana Pool price below to open that card on Mana Pool." : "Loading Mana Pool prices…"}</span></div>
-      ${allLooked ? "" : `<div class="row"><button class="btn sm" id="byFind" ${o.busy ? "disabled" : ""}>${o.busy ? `Finding cheapest printings… ${o.done}/${list.length}` : "Find the cheapest printings"}</button><span class="small muted grow">${o.busy ? "" : `about ${Math.max(1, Math.ceil(list.filter(x => !(x.c.name in CHEAP)).length / 2))} seconds`}</span></div>`}
+      ${allLooked ? "" : `<div class="row"><button class="btn sm" id="byFind" ${o.busy ? "disabled" : ""}>${o.busy ? `Finding cheapest printings… ${looked.length}/${list.length}` : "Find the cheapest printings"}</button><span class="small muted grow">${o.busy ? "" : `about ${Math.max(1, Math.ceil(list.filter(x => cheapOf(x.c.name) === undefined).length / 2))} seconds`}</span></div>`}
       ${o.err ? `<div class="small down">${esc(o.err)}</div>` : ""}
       <div class="row wrap"><button class="btn primary" id="byCopy">Copy for TCGplayer</button><a class="btn" style="color:inherit;text-decoration:none" href="https://www.tcgplayer.com/massentry" target="_blank" rel="noopener">Open TCGplayer Mass Entry</a><button class="btn" id="byWish">Add to my wishlist</button></div>
       <span class="small muted">Copy, then paste into TCGplayer's Mass Entry box. It finds sellers for every card at once.</span>
-      <div class="list" style="margin-top:6px">${list.map(x => { const ch = CHEAP[x.c.name], dp = priceOf(x.c); return `<div class="item"><img loading="lazy" src="${esc(x.c.img || "")}" alt="">
+      <div class="list" style="margin-top:6px">${list.map(x => { const ch = cheapOf(x.c.name), dp = dpOf(x.c); return `<div class="item"><img loading="lazy" src="${esc(x.c.img || "")}" alt="">
         <div class="tap" style="cursor:default"><div class="name">${x.q}× ${esc(x.c.name)}${x.side ? ` <span class="chip">sideboard</span>` : ""}</div>
           <div class="meta small"><span class="muted">${esc((x.c.set || "").toUpperCase())} #${esc(x.c.num || "")}</span><span class="num">${dp != null ? money(dp) + " ea" : "no price"}</span>
-          ${x.c.name in CHEAP ? (ch && ch.price != null ? `<span class="num ${dp == null || ch.price < dp ? "up" : "muted"}">cheapest ${money(ch.price)} · ${esc(ch.set.toUpperCase())}</span>` : `<span class="muted">no cheaper printing found</span>`) : ""}
+          ${ch ? (ch.price != null ? `<span class="num ${dp == null || ch.price < dp ? "up" : "muted"}">cheapest ${money(ch.price)} · ${esc(ch.set.toUpperCase())}${ch.foil ? ` <span class="chip foil" title="No printing has a regular price, so this is the cheapest foil">foil</span>` : ""}</span>` : `<span class="muted">${ch.failed ? "couldn't be looked up" : "no paper printing has a price"}</span>`) : ""}
           ${(() => { const m = mpRows[list.indexOf(x)]; return m ? (m.url ? `<a class="num mplink" href="${esc(m.url)}" target="_blank" rel="noopener">Mana Pool ${money(m.price)}${m.set !== x.c.set ? " · " + esc((m.set || "").toUpperCase()) : ""} ↗</a>` : `<span class="num">Mana Pool ${money(m.price)}</span>`) : o.mpState === "ok" ? `<span class="muted">not on Mana Pool</span>` : ""; })()}</div></div>
         <div class="right"><span class="price gold num">${((ch && ch.price) ?? dp) != null ? money(((ch && ch.price) ?? dp) * x.q) : `<span class="muted">—</span>`}</span></div></div>`; }).join("")}</div>`}`;
+    buyRedraw = draw;
     const sd = $("#bySide"); if (sd) sd.onchange = e => { o.side = e.target.checked; draw(); };
     const bb = $("#byBasic"); if (bb) bb.onchange = e => { o.basics = e.target.checked; draw(); };
     const fd = $("#byFind"); if (fd) fd.onclick = async () => {
-      o.busy = true; o.err = ""; o.done = list.filter(x => x.c.name in CHEAP).length; draw();
-      for (const x of list) { if (!$("#buyBody")) return; if (x.c.name in CHEAP) continue;
-        try { await findCheapest(x.c.name); } catch (e) { o.err = "Stopped: " + e.message; break; }
-        o.done++; draw(); }
+      o.busy = true; o.err = ""; draw();
+      wantCheapest(list.map(x => x.c), true); await svcIdle();          // the shared lookup; the sheet is drawn again as answers arrive
+      if (!$("#buyBody")) return;
+      const failed = list.filter(x => (cheapOf(x.c.name) || {}).failed).length; if (failed) o.err = `${failed} card${failed === 1 ? "" : "s"} couldn't be looked up. Try again in a moment.`;
       o.busy = false; draw(); loadMP();
     };
     const cp = $("#byCopy"); if (cp) cp.onclick = async () => { const text = list.map(x => `${x.q} ${x.c.name}`).join("\n");

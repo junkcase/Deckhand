@@ -179,12 +179,15 @@ async function run(opts, label) {
     for (const dd of [d, o]) for (const c of Object.values(dd.cards)) if (OLD[c.name]) c.roles = OLD[c.name].slice();
     S.roles = { "Goblin Matron": ["Tutor", "Creature", "Card draw"] };          // your own fix: never touched
     S.lists = S.lists || {}; S.lists.L1 = { id: "L1", name: "Order", items: [{ name: "Swan Song", qty: 1, card: Object.assign(slim(CARD("Swan Song")), { roles: [] }) }] };
-    save();
+    S.meta.pricedAt = Date.now(); save();       // prices counted as up to date: no price update starts after the reload below
   });
   await p.waitForTimeout(400);
   const snap = () => p.evaluate(() => { const strip = o => { const c = Object.assign({}, o); delete c.roles; return c; };
     return JSON.stringify({ coll: Object.fromEntries(Object.entries(S.coll).map(([k, e]) => [k, strip(e)])), decks: Object.fromEntries(Object.entries(S.decks).map(([id, d]) => [id, Object.assign({}, d, { cards: Object.fromEntries(Object.entries(d.cards).map(([k, c]) => [k, strip(c)])) })])), fixes: S.roles, lists: S.lists, rest: Object.keys(S).sort() }); });
   const rolesNow = () => p.evaluate(() => JSON.stringify({ coll: Object.values(S.coll).map(e => e.name + ":" + (e.roles || []).join("+")).sort(), dk: Object.values(S.decks.dk.cards).map(c => c.name + ":" + (c.roles || []).join("+")).sort(), o2: Object.values(S.decks.o2.cards).map(c => c.name + ":" + (c.roles || []).join("+")).sort() }));
+  // background work started earlier has finished first (printing checks, cheapest-printing lookups), so the
+  // "before" picture isn't taken halfway through it
+  await p.waitForFunction(() => !refreshing && !VERIFY.busy && !VERIFY.q.size && !svcBusy && !svcFlushT && !svcWant.size, null, { timeout: 30000 }).catch(() => {}); await p.waitForTimeout(300);
   const before = await snap(), rolesOld = await rolesNow(), qty0 = await p.evaluate(() => Object.values(S.coll).map(e => e.qty).join());
   await p.evaluate(() => { deckTab.dk = "balance"; balMode.dk = "optimize"; go("decks", "dk"); }); await p.waitForSelector("#opStale");
   ok(/4 cards in this deck have roles saved under Deckhand's older rules/.test(await txt("#opStale")), `${label}: the analysis finds the 4 deck cards whose saved roles differ from the current rules (${(await txt("#opStale")).slice(0, 90)})`);

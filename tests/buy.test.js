@@ -3,7 +3,9 @@ const { chromium, devices } = require("playwright"); const { spawn } = require("
 const ok = (c, m) => { console.log(c ? "ok  " : "FAIL", m); if (!c) process.exitCode = 1; };
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
 const C = (id, name, usd, o = {}) => Object.assign({ object: "card", id, oracle_id: "o" + id, name, set: "cmm", set_name: "CMM", collector_number: id.length + "", rarity: "rare", type_line: "Artifact", cmc: 2, mana_cost: "{2}", colors: [], color_identity: [], prices: { usd: usd == null ? null : String(usd) }, finishes: ["nonfoil"], legalities: { commander: "legal" }, image_uris: { small: `https://cards.scryfall.io/small/front/a/b/${id}.jpg?1`, normal: `https://cards.scryfall.io/normal/front/a/b/${id}.jpg?1` } }, o);
-const CHEAPEST = { "Mana Crypt": C("c9-mc2", "Mana Crypt", 120, { set: "2xm", collector_number: "270" }), "Smothering Tithe": C("st2", "Smothering Tithe", 18, { set: "rna" }), "Pyroblast": C("py2", "Pyroblast", 1.1, { set: "ice" }) };
+// the cheapest paper printing of each card (other printings of the same cards: same oracle id as the deck's copy), as Scryfall's search answers it
+const PAPER = { digital: false, games: ["paper"] };
+const CHEAPEST = { "Mana Crypt": C("c9-mc2", "Mana Crypt", 120, Object.assign({ set: "2xm", collector_number: "270", oracle_id: "oc2-crypt" }, PAPER)), "Smothering Tithe": C("st2", "Smothering Tithe", 18, Object.assign({ set: "rna", oracle_id: "od3-tithe" }, PAPER)), "Pyroblast": C("py2", "Pyroblast", 1.1, Object.assign({ set: "ice", oracle_id: "ob5-pyro" }, PAPER)) };
 async function run(opts, shot) {
   const srv = spawn("python3", ["-m", "http.server", "8784", "--bind", "127.0.0.1"], { cwd: __dirname, stdio: "ignore" }); await new Promise(r => setTimeout(r, 600));
   const b = await chromium.launch(), ctx = await b.newContext(opts), p = await ctx.newPage(), errs = [], searches = [];
@@ -16,8 +18,9 @@ async function run(opts, shot) {
     r.fulfill({ status: D[f] ? 200 : 404, contentType: "application/json", headers: { "Access-Control-Allow-Origin": "*" }, body: D[f] ? JSON.stringify(D[f]) : "404" }); });
   await p.route("https://cards.scryfall.io/**", r => r.fulfill({ status: 200, contentType: "image/png", body: PNG }));
   await p.route("https://api.scryfall.com/**", r => { const u = decodeURIComponent(r.request().url());
-    if (u.includes("/cards/search")) { if (u.includes("usd>0")) searches.push(u); const nm = (u.match(/!"([^"]+)"/) || [])[1]; const c = CHEAPEST[nm];
-      return c ? r.fulfill({ status: 200, contentType: "application/json", headers: { "Access-Control-Allow-Origin": "*" }, body: JSON.stringify({ object: "list", data: [c], has_more: false, total_cards: 1 }) })
+    // the cheapest-printing lookup asks for several names in one search: each name with a cheaper printing is answered
+    if (u.includes("/cards/search")) { if (u.includes("usd>0")) searches.push(u); const rows = [...u.matchAll(/!"([^"]+)"/g)].map(m => CHEAPEST[m[1]]).filter(Boolean);
+      return rows.length ? r.fulfill({ status: 200, contentType: "application/json", headers: { "Access-Control-Allow-Origin": "*" }, body: JSON.stringify({ object: "list", data: rows, has_more: false, total_cards: rows.length }) })
         : r.fulfill({ status: 404, contentType: "application/json", headers: { "Access-Control-Allow-Origin": "*" }, body: JSON.stringify({ object: "error", details: "No cards found" }) }); }
     r.fulfill({ status: 404, headers: { "Access-Control-Allow-Origin": "*" }, body: "{}" }); });
   await p.goto("http://127.0.0.1:8784/app_real.html"); await p.waitForTimeout(500);
@@ -72,8 +75,8 @@ async function run(opts, shot) {
     ok(JSON.stringify(R.list) === JSON.stringify(["1× <img src=x onerror=__x=1> Card", "1× Mana Crypt", "2× Pyroblast sideboard", "1× Smothering Tithe"]), `${label}: lists only what you're short, sideboard marked, basics left out ${JSON.stringify(R.list)}`);
     ok(R.sum[0] === "5" && R.sum[1] === "$206.00" && R.sum[2] === "—", `${label}: count and cost at the deck's printings ${JSON.stringify(R.sum)}`);
     ok(R.noSide.length === 3 && R.withBasic.some(n => /9× Forest/.test(n)), `${label}: sideboard and basic-land switches`);
-    ok(R.searches === 4 && R.sum2[2] === "$140.20" && R.findMs < 6000, `${label}: cheapest printings found (${R.searches} lookups, ${R.findMs} ms) and totalled ${JSON.stringify(R.sum2)}`);
-    ok(R.rows.some(t => /Mana Crypt.*cheapest \$120\.00 · 2XM/.test(t)) && R.rows.some(t => /Card.*no price.*no cheaper printing found/.test(t)), `${label}: each card shows its cheapest printing, or says none was found`);
+    ok(R.searches === 1 && R.sum2[2] === "$140.20" && R.findMs < 6000, `${label}: cheapest printings found in one search (${R.searches}, ${R.findMs} ms) and totalled ${JSON.stringify(R.sum2)}`);
+    ok(R.rows.some(t => /Mana Crypt.*cheapest \$120\.00 · 2XM/.test(t)) && R.rows.some(t => /Card.*no price.*no paper printing has a price/.test(t)), `${label}: each card shows its cheapest printing, or says none was found`);
     ok(R.clip === "1 <img src=x onerror=__x=1> Card\n1 Mana Crypt\n2 Pyroblast\n1 Smothering Tithe", `${label}: copies a TCGplayer Mass Entry list ${JSON.stringify(R.clip)}`);
     ok(R.link[0] === "https://www.tcgplayer.com/massentry" && R.link[1] === "_blank", `${label}: links to TCGplayer Mass Entry in a new tab`);
     ok(R.wish.join() === "<img src=x onerror=__x=1> Card×1,Mana Crypt×1,Pyroblast×2,Smothering Tithe×1" && R.wish2 === 5 && /already/.test(R.wishToast), `${label}: wishlist gets them once, not twice ${JSON.stringify(R.wish)}`);

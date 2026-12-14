@@ -24,7 +24,7 @@ async function run(opts, label) {
   await p.route("https://cards.scryfall.io/**", r => r.fulfill({ status: 200, contentType: "image/png", body: PNG }));
   await p.route("https://json.edhrec.com/**", r => { if (M.edhDown) return r.abort("failed"); const k = new URL(r.request().url()).pathname.replace(/^\/pages\//, "").replace(/\.json$/, ""); return EDH[k] ? r.fulfill({ status: 200, contentType: "application/json", headers: { "Access-Control-Allow-Origin": "*" }, body: JSON.stringify(EDH[k]) }) : r.fulfill({ status: 404, headers: { "Access-Control-Allow-Origin": "*" }, body: "{}" }); });
   await p.route("https://api.scryfall.com/**", r => { const u = decodeURIComponent(r.request().url()), J = (j, st = 200) => r.fulfill({ status: st, contentType: "application/json", headers: { "Access-Control-Allow-Origin": "*" }, body: JSON.stringify(j) });
-    if (u.includes("/cards/collection")) { M.sf++; const ids = JSON.parse(r.request().postData()).identifiers; return J({ data: ids.map(i => CARDS.find(c => c.name === i.name || c.id === i.id)).filter(Boolean), not_found: [] }); }
+    if (u.includes("/cards/collection")) { const ids = JSON.parse(r.request().postData()).identifiers; if (ids.some(i => !i.id)) M.sf++;      /* a lookup by name; a printing check asks by id */ return J({ data: ids.map(i => CARDS.find(c => c.name === i.name || c.id === i.id)).filter(Boolean), not_found: [] }); }
     return J({ data: [] }, u.includes("/cards/search") ? 200 : 404); });
   await p.route(u => /^https:/.test(u.href) && !/scryfall|edhrec/.test(u.hostname), r => r.fulfill({ status: 404, headers: { "Access-Control-Allow-Origin": "*" }, body: "{}" }));
   await p.goto("http://127.0.0.1:8900/app_real.html"); await p.waitForTimeout(500);

@@ -110,6 +110,8 @@ async function run(opts, shot) {
   R.ccc = [await grid(), await cnt()];
   await p.click("#sdBack"); await p.waitForSelector("#setsBody .setrow"); await p.fill("#setFind", ""); await p.waitForTimeout(60);
   await p.click('#setsBody [data-set="bbb"]'); await p.click('#sdTab [data-t="miss"]'); await p.waitForTimeout(400);
+  // the set list has loaded (a condition, not a fixed time: the request can wait behind a background price check)
+  await p.waitForFunction(() => !/loads the set list from Scryfall/.test(document.querySelector("#setD").textContent), null, { timeout: 8000 }).catch(() => {});
   R.complete = await p.$eval("#setD", e => e.textContent.replace(/\s+/g, " "));
   R.overflow = await p.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1);
   R.errs = errs; await b.close(); srv.kill(); return R;
