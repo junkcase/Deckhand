@@ -1,11 +1,12 @@
-// Stage 2K-6-1: an open Replace confirmation stays open when a background update (prices, bracket data) draws the Upgrade tab again.
+// Stage 2K-6-1: an open Replace confirmation stays open when a background update (the bracket data) draws the Upgrade tab again.
+// (Since D1C 5b Upgrade has no prices: the sections about prices arriving and the budget preset are gone.)
 // It stays for the same two cards, shows the update in its row, and replaces only when you press Replace, exactly once; Cancel closes it.
 // If the suggestion it was for isn't in the list the update draws, it closes and a message says so; nothing is replaced. A redraw you
 // cause yourself (a preset, another button) closes it as before. "Replace and move my copy" works the same way (Stage 2K-6-1A), and
 // a message about a closed confirmation waits while a message with an Undo is on screen, instead of taking its place.
 // Real data: the Brago deck and its prices (real_decks_fixture.js, read only; Scryfall Oracle Cards bulk data, Nov 16, 2026), the
 // candidates' real prices (Cyclonic Rift $41.55), Commander Spellbook's combos and Scryfall's 53 Game Changers (the data block is
-// upg_budget.test.js's). SYNTHETIC, and said so where used: the EDHREC figures, what Scryfall's cheapest-printing search answers
+// upg_budget.test.js, removed in D1C 5b). SYNTHETIC, and said so where used: the EDHREC figures, what Scryfall's cheapest-printing search answers
 // (Thran Dynamo $1.95; Generous Gift has no priced printing), the delays and failures, the changes of sections 4 and 8, and the other
 // deck of section 7.
 const { chromium, devices } = require("playwright"); const { spawn } = require("child_process");
@@ -61,7 +62,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     await p.waitForSelector('#dTabs [data-t="upgrade"]'); await p.waitForTimeout(200);
     return { p, errs, M, context };
   };
-  const settled = p => p.waitForFunction(() => document.querySelector("#uCap") && !document.querySelector("#uPending") && !/Checking each/.test((document.querySelector("#uImpact") || {}).textContent || "Checking each"), null, { timeout: 30000 }).then(() => p.waitForTimeout(300));
+  const settled = p => p.waitForFunction(() => document.querySelector("#uBox") && !document.querySelector("#uPending") && !/Checking each/.test((document.querySelector("#uImpact") || {}).textContent || "Checking each"), null, { timeout: 30000 }).then(() => p.waitForTimeout(300));
   const answered = async (M, k) => { for (let i = 0; i < 300 && !M[k]; i++) await sleep(100); await sleep(900); return !!M[k]; };
   const note = p => p.evaluate(() => (document.querySelector("#uCapNote") || {}).textContent || null);
   const buySub = p => p.evaluate(() => { const h = [...document.querySelectorAll(".group-h")].find(x => /To buy/.test(x.textContent)); return h ? h.nextElementSibling.textContent : null; });
@@ -88,27 +89,8 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   const ASK = (cut, add) => `Take out ${cut} and put in ${add}?`;
   const START = { "Arcane Signet": 1, "Thran Dynamo": 0, "Dour Port-Mage": 1, "Cyclonic Rift": 0 };
   try {
-    // 1. prices arrive while the confirmation is open: it stays open for the same two cards, the row shows the price that arrived,
-    //    nothing is replaced until Replace is pressed, and then exactly once, at that price
-    { const { p, errs, M, context } = await open({}, { price: 4000 });
-      await p.click('#dTabs [data-t="upgrade"]'); await p.waitForFunction(() => document.querySelector(".swap") && /Looking up prices/.test((document.querySelector("#uPending") || {}).textContent || ""), null, { timeout: 20000 });
-      await watch(p); const r0 = await openConfirm(p, "Thran Dynamo");
-      ok(/Looking up price…/.test(r0.text) && (c => c.length === 1 && c[0].swap === "Arcane Signet → Thran Dynamo" && c[0].text.startsWith(ASK("Arcane Signet", "Thran Dynamo")))(await confs(p)), "before the prices arrive: one confirmation, for Arcane Signet → Thran Dynamo, whose price is still being looked up");
-      await answered(M, "priced"); const c1 = await confs(p), r1 = await rowOf(p, "Thran Dynamo"), d1 = await deckNow(p);
-      ok((await redraws(p)) >= 1 && !(await p.$("#uPending")), `the prices arrived and the tab was drawn again (${await redraws(p)} redraw(s))`);
-      ok(c1.length === 1 && c1[0].swap === "Arcane Signet → Thran Dynamo" && c1[0].text.startsWith(ASK("Arcane Signet", "Thran Dynamo")), `the confirmation is still open, once, for the same two cards (${JSON.stringify(c1)})`);
-      ok(/\$1\.95, cheapest printing/.test(r1.text) && !/Looking up price…/.test(r1.text), "its row shows the price that arrived ($1.95, cheapest printing)");
-      ok(!d1.replaced.length && JSON.stringify(d1.q) === JSON.stringify(START), "nothing was replaced because the prices arrived");
-      await p.click(`#sy-${r1.i}`); await settled(p); const d2 = await deckNow(p);
-      ok(JSON.stringify(d2.replaced) === JSON.stringify(["Replaced Arcane Signet with Thran Dynamo"]) && d2.price === 1.95 && d2.q["Arcane Signet"] === 0 && d2.q["Thran Dynamo"] === 1, `Replace after the update: exactly one replacement, Arcane Signet → Thran Dynamo, saved at $1.95 (${JSON.stringify(d2)})`);
-      ok(!(await confs(p)).length && !(await rowOf(p, "Thran Dynamo")), "the confirmation is closed and the swap is gone from the list");
-      await answered(M, "combos"); await p.waitForTimeout(500);
-      ok(JSON.stringify((await deckNow(p)).replaced) === JSON.stringify(["Replaced Arcane Signet with Thran Dynamo"]), "still one replacement after the bracket data arrives too");
-      ok(!errs.length, "no errors" + (errs.length ? ": " + errs[0] : "")); await context.close(); }
-
-    // 2. bracket data arrives while the confirmation is open: it stays open, the row gains its bracket line; Cancel closes it,
-    //    and a later price update doesn't bring it back or replace anything
-    { const { p, errs, M, context } = await open({}, { combo: 3000, price: 6000 });
+    // 2. bracket data arrives while the confirmation is open: it stays open, the row gains its bracket line; Cancel closes it
+    { const { p, errs, M, context } = await open({}, { combo: 3000 });
       await p.click('#dTabs [data-t="upgrade"]'); await p.waitForFunction(() => document.querySelector(".swap") && /Checking each/.test((document.querySelector("#uImpact") || {}).textContent || ""), null, { timeout: 20000 });
       await watch(p); const r0 = await openConfirm(p, "Cyclonic Rift");
       ok(/Bracket impact not checked yet/.test(r0.text), "before the bracket data arrives, Dour Port-Mage → Cyclonic Rift says its bracket impact isn't checked yet");
@@ -118,73 +100,40 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
       ok(!(await deckNow(p)).replaced.length, "nothing was replaced because the bracket data arrived");
       await p.click(`#sn-${r1.i}`); await p.waitForTimeout(200);
       ok(!(await confs(p)).length, "Cancel closes it");
-      await answered(M, "priced"); const d = await deckNow(p);
-      ok(!(await confs(p)).length && !d.replaced.length && JSON.stringify(d.q) === JSON.stringify(START) && !(await p.$("#uPending")), "the prices arrive after Cancel: the tab is drawn with them, the confirmation stays closed, nothing is replaced");
-      ok(!errs.length, "no errors" + (errs.length ? ": " + errs[0] : "")); await context.close(); }
-
-    // 3. several background updates in a row (prices, then bracket data): still one confirmation, no replacement; Replace then replaces once
-    { const { p, errs, M, context } = await open({}, { price: 2500, combo: 5500 });
-      await p.click('#dTabs [data-t="upgrade"]'); await p.waitForFunction(() => document.querySelector(".swap") && /Looking up prices/.test((document.querySelector("#uPending") || {}).textContent || ""), null, { timeout: 20000 });
-      await watch(p); await openConfirm(p, "Cyclonic Rift");
-      await answered(M, "priced"); const n1 = await redraws(p), c1 = await confs(p);
-      await answered(M, "combos"); const n2 = await redraws(p), c2 = await confs(p), d = await deckNow(p);
-      ok(n1 >= 1 && n2 > n1, `two background updates, each drawn (${n1}, then ${n2} redraws)`);
-      ok(c1.length === 1 && c2.length === 1 && c2[0].swap === "Dour Port-Mage → Cyclonic Rift" && (await p.$$("#dPane .confirm:not([hidden])")).length === 1, "after each one: exactly one confirmation, for Dour Port-Mage → Cyclonic Rift");
-      ok(!d.replaced.length && JSON.stringify(d.q) === JSON.stringify(START), "no replacement from either update");
-      await p.click(`#sy-${(await rowOf(p, "Cyclonic Rift")).i}`); await settled(p); await p.waitForTimeout(600); const d2 = await deckNow(p);
-      ok(JSON.stringify(d2.replaced) === JSON.stringify(["Replaced Dour Port-Mage with Cyclonic Rift"]) && d2.price === 41.55 && d2.q["Dour Port-Mage"] === 0 && d2.q["Cyclonic Rift"] === 1, `Replace: exactly one replacement, at $41.55 (${JSON.stringify(d2)})`);
+      const d = await deckNow(p);
+      ok(!(await confs(p)).length && !d.replaced.length && JSON.stringify(d.q) === JSON.stringify(START), "after Cancel the confirmation stays closed and nothing is replaced");
       ok(!errs.length, "no errors" + (errs.length ? ": " + errs[0] : "")); await context.close(); }
 
     // 4. the suggestion is no longer valid when the update arrives: the confirmation closes and says so, nothing is replaced.
-    //    SYNTHETIC: a $1 cap arriving from another device while the confirmation is open (written to the deck without drawing the tab,
-    //    as a change that hasn't been shown yet); the price that then arrives, $1.95, is over it
-    { const { p, errs, M, context } = await open({}, { price: 4000 });
-      await p.click('#dTabs [data-t="upgrade"]'); await p.waitForFunction(() => document.querySelector(".swap") && /Looking up prices/.test((document.querySelector("#uPending") || {}).textContent || ""), null, { timeout: 20000 });
-      await p.waitForFunction(() => !/Checking each/.test((document.querySelector("#uImpact") || {}).textContent || "Checking each"), null, { timeout: 20000 });     // the bracket data first, so the prices are the update
+    //    SYNTHETIC: the swap skipped on another device while the confirmation is open (written to the deck without drawing the tab, as a
+    //    change that hasn't been shown yet); the bracket data that then arrives draws the tab
+    { const { p, errs, M, context } = await open({}, { combo: 4000 });
+      await p.click('#dTabs [data-t="upgrade"]'); await p.waitForFunction(() => document.querySelector(".swap") && /Checking each/.test((document.querySelector("#uImpact") || {}).textContent || ""), null, { timeout: 20000 });
       await watch(p); await openConfirm(p, "Thran Dynamo");
-      await p.evaluate(() => { S.decks.brago.upg.cap = 1; });
-      await answered(M, "priced"); const t = await toasts(p), d = await deckNow(p);
-      ok(!(await rowOf(p, "Thran Dynamo")) && !(await confs(p)).length, "Thran Dynamo ($1.95) is no longer suggested under the $1 cap: its confirmation is closed, no other one is opened");
+      await p.evaluate(() => { const u = S.decks.brago.upg; u.rejected = [...(u.rejected || []), "Arcane Signet→Thran Dynamo"]; });
+      await answered(M, "combos"); const t = await toasts(p), d = await deckNow(p);
+      ok(!(await rowOf(p, "Thran Dynamo")) && !(await confs(p)).length, "Arcane Signet → Thran Dynamo (skipped on another device) is no longer suggested: its confirmation is closed, no other one is opened");
       ok(t.includes("Arcane Signet → Thran Dynamo is no longer suggested, so its Replace confirmation was closed. Nothing was replaced."), `and a message says so (${JSON.stringify(t)})`);
       ok(!d.replaced.length && JSON.stringify(d.q) === JSON.stringify(START), "nothing was replaced");
       ok(!errs.length, "no errors" + (errs.length ? ": " + errs[0] : "")); await context.close(); }
-    // the suggestions are being checked again when the update arrives (a cap, and a failed price due to be looked up again): the swaps
-    // aren't shown meanwhile, so the confirmation closes and says why; when the price is found, the swaps return without it, nothing replaced.
-    // SYNTHETIC: the failed lookup (HTTP 500), a $50 cap from another device, and the failure dated 31 s ago so it is due again
-    { const { p, errs, M, context } = await open({}, { fail: true, combo: 6000 });
-      await p.click('#dTabs [data-t="upgrade"]'); await p.waitForFunction(() => document.querySelector(".swap") && !document.querySelector("#uPending") && /Price couldn't be checked/.test(document.body.textContent), null, { timeout: 30000 });
-      await watch(p); await openConfirm(p, "Thran Dynamo");
-      await p.evaluate(() => { S.decks.brago.upg.cap = 50; UPFAIL.set("Thran Dynamo", Date.now() - 31000); }); M.fail = false; M.priced = 0;
-      await answered(M, "combos"); const t = await toasts(p);
-      ok(t.includes("The Replace confirmation for Arcane Signet → Thran Dynamo was closed while the suggestions are checked again. Nothing was replaced."), `bracket data arrives while the suggestions are checked again: the confirmation is closed and a message says why (${JSON.stringify(t)})`);
-      await answered(M, "priced"); await settled(p); const d = await deckNow(p), r = await rowOf(p, "Thran Dynamo");
-      ok(r && /\$1\.95, cheapest printing/.test(r.text) && !(await confs(p)).length && !d.replaced.length && JSON.stringify(d.q) === JSON.stringify(START), "the price is found and the swaps return: Thran Dynamo at $1.95, no confirmation open, nothing replaced");
-      ok(!errs.length, "no errors" + (errs.length ? ": " + errs[0] : "")); await context.close(); }
 
-    // 5. unchanged: a redraw you cause yourself (pressing a budget preset) closes the confirmation as before, with no message
-    { const { p, errs, context } = await open({}, {});
-      await p.click('#dTabs [data-t="upgrade"]'); await settled(p); await watch(p);
-      await openConfirm(p, "Cyclonic Rift"); await p.click('#uBud [data-b="50"]'); await settled(p);
-      ok(!(await confs(p)).length && !(await toasts(p)).length && !(await deckNow(p)).replaced.length && (await saved(p)).budget === 50, "a budget preset pressed with the confirmation open: $50 chosen, the confirmation closes, no message, nothing replaced");
-      ok(!errs.length, "no errors" + (errs.length ? ": " + errs[0] : "")); await context.close(); }
-
-    // 6. phone and computer: the confirmation, scrolled to the middle of the screen, stays where it was when the prices arrive
+    // 6. phone and computer: the confirmation, scrolled to the middle of the screen, stays where it was when the bracket data arrives
     for (const [label, ctx] of [["phone", { ...devices["Pixel 7"] }], ["computer", { viewport: { width: 1280, height: 700 } }]]) {
-      const { p, errs, M, context } = await open({}, { price: 3000 }, ctx);
-      await p.click('#dTabs [data-t="upgrade"]'); await p.waitForFunction(() => document.querySelector(".swap") && /Looking up prices/.test((document.querySelector("#uPending") || {}).textContent || ""), null, { timeout: 20000 });
+      const { p, errs, M, context } = await open({}, { combo: 3000 }, ctx);
+      await p.click('#dTabs [data-t="upgrade"]'); await p.waitForFunction(() => document.querySelector(".swap") && /Checking each/.test((document.querySelector("#uImpact") || {}).textContent || ""), null, { timeout: 20000 });
       const r = await rowOf(p, "Thran Dynamo"); await p.click(`[data-srep="${r.i}"]`); await p.waitForTimeout(150);
-      // where the confirmation is on the screen, whether it is wholly on screen, and its row (whose price fills in above it)
+      // where the confirmation is on the screen, whether it is wholly on screen, and its row (whose bracket line fills in above it)
       const top = () => p.evaluate(() => { const b = [...document.querySelectorAll("#dPane .confirm")].find(b => !b.hidden); if (!b) return null; const r = b.getBoundingClientRect();
         return { row: Math.round(b.closest(".swap").getBoundingClientRect().top), seen: r.top >= 0 && r.bottom <= innerHeight, box: Math.round(r.top) }; });
       await p.evaluate(() => { const b = [...document.querySelectorAll("#dPane .confirm")].find(b => !b.hidden); b.scrollIntoView({ block: "center" }); }); await p.waitForTimeout(200);
-      const t0 = await top(); await answered(M, "priced"); const t1 = await top();
-      ok(t0 && t1 && Math.abs(t1.box - t0.box) <= 2 && t1.seen && (await confs(p)).length === 1, `${label}: the prices arrive: the confirmation stays open, on screen, at the same height (${t0 && t0.box} → ${t1 && t1.box} px from the top; its row ${t0 && t0.row} → ${t1 && t1.row} px, as the prices above it filled in)`);
+      const t0 = await top(); await answered(M, "combos"); await bracketDrawn(p, "Thran Dynamo"); const t1 = await top();
+      ok(t0 && t1 && Math.abs(t1.box - t0.box) <= 2 && t1.seen && (await confs(p)).length === 1, `${label}: the bracket data arrives: the confirmation stays open, on screen, at the same height (${t0 && t0.box} → ${t1 && t1.box} px from the top; its row ${t0 && t0.row} → ${t1 && t1.row} px, as the prices above it filled in)`);
       ok(!errs.length, `${label}: no errors` + (errs.length ? ": " + errs[0] : "")); await context.close(); }
 
     // 7. "Replace and move my copy": your only copy of Cyclonic Rift is in another deck and copies aren't shared, so the confirmation offers
     //    to move it (as upg.test.js sets it up). It stays open, with that choice, through a background update; moving replaces once, takes
     //    the copy out of the other deck and puts it in this one, and a later update repeats nothing. SYNTHETIC: the other deck, "Spare deck"
-    { const { p, errs, M, context } = await open({}, { combo: 3000, price: 6500 });
+    { const { p, errs, M, context } = await open({}, { combo: 3000 });
       await p.evaluate(() => { S.settings.shareCopies = false; addToColl(slim(__C["Cyclonic Rift"]), "nonfoil", 1, "main");
         const o = { id: "spare", name: "Spare deck", format: "commander", cmdr: [], cards: {}, created: 1, updated: 1 }; addToDeck(o, slim(__C["Cyclonic Rift"]), 1, false, true); S.decks.spare = o; save(); });
       const moveNow = () => p.evaluate(() => { const d = S.decks.brago, h = (d.history || []).filter(h => h.out);
@@ -202,25 +151,22 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
       await p.click(`#sm-${r1.i}`); await p.waitForTimeout(800); const m2 = await moveNow();
       ok(JSON.stringify(m2.replaced) === JSON.stringify(["Replaced Dour Port-Mage with Cyclonic Rift (moved from Spare deck)"]) && JSON.stringify(m2.moved) === JSON.stringify(["spare"]), `“Replace and move my copy”: exactly one replacement, with the copy moved from Spare deck (${JSON.stringify(m2.replaced)})`);
       ok(m2.spare === 0 && m2.here === 1 && m2.out === 0 && m2.owned === 1 && !(await confs(p)).length, "Cyclonic Rift left Spare deck and is in this deck in place of Dour Port-Mage; you still own the one copy; the confirmation is closed");
-      await answered(M, "priced"); const m3 = await moveNow();
-      ok(JSON.stringify(m3) === JSON.stringify(m2) && !(await confs(p)).length, "the prices arrive afterwards: nothing is replaced or moved again");
       ok(!errs.length, "no errors" + (errs.length ? ": " + errs[0] : "")); await context.close(); }
 
     // 8. an Undo message on screen when a background update closes a confirmation whose suggestion went away: the Undo isn't replaced,
     //    stays for its usual time and still works; the closed-confirmation message follows once it has gone, once. Pressing Undo, and not.
-    //    SYNTHETIC: the $1 cap from another device (as in section 4); the moment the prices arrive is chosen by the test (M.hold)
+    //    SYNTHETIC: the swap skipped on another device (as in section 4); the bracket data arrives a few seconds in
     const GONE = "Arcane Signet → Thran Dynamo is no longer suggested, so its Replace confirmation was closed. Nothing was replaced.";
     for (const undo of [true, false]) {
-      let release; const hold = new Promise(r => release = r);
-      const { p, errs, M, context } = await open({}, { hold });
-      await p.click('#dTabs [data-t="upgrade"]'); await p.waitForFunction(() => document.querySelector(".swap") && /Looking up prices/.test((document.querySelector("#uPending") || {}).textContent || "") && !/Checking each/.test((document.querySelector("#uImpact") || {}).textContent || "Checking each"), null, { timeout: 20000 });
+      const { p, errs, M, context } = await open({}, { combo: 4000 });
+      await p.click('#dTabs [data-t="upgrade"]'); await p.waitForFunction(() => document.querySelector(".swap") && /Checking each/.test((document.querySelector("#uImpact") || {}).textContent || ""), null, { timeout: 20000 });
       await watch(p);
       const toastNow = () => p.evaluate(() => ({ text: $("#toastRoot").textContent, undo: !!$("#toastAct") }));
       const a = await rowOf(p, "Cyclonic Rift"); await p.click(`[data-sadd="${a.i}"]`); const tAdd = Date.now(); await p.waitForTimeout(300);
       ok((await toastNow()).text === "Added Cyclonic RiftUndo" && (await toastNow()).undo && (await deckNow(p)).q["Cyclonic Rift"] === 1, `${undo ? "Undo pressed" : "Undo left"}: “Add without cutting” on Cyclonic Rift: added, with an Undo message`);
-      await openConfirm(p, "Thran Dynamo"); await p.evaluate(() => { S.decks.brago.upg.cap = 1; }); release(); await answered(M, "priced");
+      await openConfirm(p, "Thran Dynamo"); await p.evaluate(() => { const u = S.decks.brago.upg; u.rejected = [...(u.rejected || []), "Arcane Signet→Thran Dynamo"]; }); await answered(M, "combos");
       const t1 = await toastNow(), d1 = await deckNow(p);
-      ok(!(await rowOf(p, "Thran Dynamo")) && !(await confs(p)).length && !(await p.$$('#dPane [id^="sy-"], #dPane [id^="sm-"]')).length, "the prices arrive: Thran Dynamo ($1.95) is no longer suggested under the $1 cap; its confirmation is closed and no Replace button of a confirmation is left to press");
+      ok(!(await rowOf(p, "Thran Dynamo")) && !(await confs(p)).length && !(await p.$$('#dPane [id^="sy-"], #dPane [id^="sm-"]')).length, "the bracket data arrives: Arcane Signet → Thran Dynamo (skipped elsewhere) is no longer suggested; its confirmation is closed and no Replace button of a confirmation is left to press");
       ok(t1.text === "Added Cyclonic RiftUndo" && t1.undo && !(await toasts(p)).includes(GONE), `the Undo message is still on screen, with its Undo (“${t1.text}”); the closed-confirmation message waits`);
       ok(d1.q["Arcane Signet"] === 1 && d1.q["Thran Dynamo"] === 0 && !d1.replaced.length, "nothing was replaced");
       if (undo) {

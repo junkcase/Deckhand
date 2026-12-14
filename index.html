@@ -6957,7 +6957,7 @@ function roleSheet(d, c) {
   $("#roSave").onclick = () => { S.roles = S.roles || {}; S.roles[c.name] = [...document.querySelectorAll("#roBody input:checked")].map(i => i.value).concat(typeOf(c.type) === "Land" ? ["Land"] : []); save(); closeSheet(); };
   const rr = $("#roReset"); if (rr) rr.onclick = () => { delete S.roles[c.name]; save(); closeSheet(); };
 }
-/* ---------- Upgrade My Deck: what to cut, what to put in instead, within a budget ----------
+/* ---------- Upgrade My Deck: what to cut and what to put in instead (no prices: D1C 5b) ----------
    Rules-based, using EDHREC's numbers for this commander (and theme), card roles from rules text, the deck's
    balance and your collection. Every change is recorded in the deck's history and can be undone. */
 const UPG_W = { synergy: 25, theme: 20, gap: 20, community: 15, curve: 10, owned: 10 };
@@ -7863,35 +7863,7 @@ const pct0 = x => x == null ? "—" : Math.round(x * 100) + "%";
 const sgn = x => x == null ? "—" : (x >= 0 ? "+" : "") + Math.round(x * 100) + "%";
 // a candidate fits the deck: inside the commanders' colors, and legal in the deck's format (its saved legality)
 const upgEligible = (d, c, ci) => !(ci && (c.ci || []).some(x => !ci.includes(x))) && !(d.format !== "casual" && c.leg && c.leg[d.format] && c.leg[d.format] !== "l");
-// A candidate's price (Stage 2J-6). A lookup by name returns the newest printing, which often has no price yet (a new precon reprint
-// of a staple), so a card without one is looked up again for its cheapest priced printing. UPRICE holds that answer, null when no
-// printing has a price; it lasts for the visit. An unknown price is never taken as $0.
-const UPRICE = new Map(), priceKnown = v => v != null && !isNaN(v);
-// a lookup that failed (Scryfall unreachable, too slow, offline, pausing requests, or an unusable answer) is not "no price": those
-// names are kept apart, with when it failed (memory only), and looked up again once 30 s have passed; a price already found is never erased
-const UPFAIL = new Map(), UPRETRY = 30000, upgPriceFailed = n => !UPRICE.has(n) && UPFAIL.has(n);
-const upgPrice = c => { const v = priceOf(c); return priceKnown(v) ? v : UPRICE.has(c.name) ? UPRICE.get(c.name) : null; };
-const upgPriceLooked = c => !priceKnown(priceOf(c)) && priceKnown(upgPrice(c));      // priced from its cheapest printing
-// why a price isn't shown, worded the same in a swap's row and in Compare: still being looked up; the lookup failed (it is tried again
-// later); looked up, and no printing has a price on Scryfall; or, for the card going out (its printing in the deck), it has none
-const upgPriceWhy = (c, looking, inDeck) => inDeck ? (priceKnown(priceOf(c)) ? "" : "No price for this printing") : priceKnown(upgPrice(c)) ? ""
-  : looking ? "Looking up price…" : upgPriceFailed(c.name) ? "Price couldn't be checked" : UPRICE.has(c.name) ? "Price unknown: no printing has a price on Scryfall" : "Price unknown";
-// a price difference as the swap row and Compare show it: none when either price isn't known; $0.00 when they cost the same to the
-// cent (never +$0.00 or −$0.00); otherwise + or − and the amount
-const upgDiffText = dif => dif == null ? "" : Math.round(dif * 100) === 0 ? ` (${money(0)})` : ` (${dif > 0 ? "+" : "−"}${money(Math.abs(dif))})`;
-async function upgCheapest(names) {           // a few names per Scryfall search, each answered by its lowest-priced printing (prefer:usd-low)
-  const todo = [...new Set(names)].filter(n => !UPRICE.has(n));
-  for (let i = 0; i < todo.length;) {
-    let q = "", j = i; for (; j < todo.length && (!q || q.length + todo[j].length < 900); j++) q += (q ? " or " : "") + `!"${todo[j].replace(/"/g, "")}"`;
-    const batch = todo.slice(i, j); i = j;
-    // { now: true }: the 8 s limit on a stalled request (tried again twice) that the tab's other lookups have
-    const list = r => { if (!r || !Array.isArray(r.data)) throw new Error("unusable answer"); return r.data; };
-    try { let r = await sf(`/cards/search?q=${encodeURIComponent(`(${q}) prefer:usd-low`)}&unique=cards`, null, { now: true }), got = [...list(r)];
-      while (r.has_more && r.next_page) { r = await sf(r.next_page, null, { now: true }); got.push(...list(r)); }
-      for (const n of batch) { const c = got.find(x => x.name === n || x.name.split(" // ")[0] === n), v = c ? priceOf({ prices: c.prices }) : null; UPRICE.set(n, priceKnown(v) ? v : null); UPFAIL.delete(n); }
-    } catch (e) { const t = Date.now(); for (const n of batch) if (!UPRICE.has(n)) UPFAIL.set(n, t); }        // couldn't be looked up: kept apart from "no price", tried again later
-  }
-}
+const priceKnown = v => v != null && !isNaN(v);
 // the candidate pool depends on the commanders' combined colors and the format, not only the first commander and theme
 const upgKey = d => deckCommanderName(d) + "|" + ((d.themes || [])[0] || null) + "|" + (deckCI(d) || []).join("") + "|" + d.format;
 async function upgradeData(d) {
@@ -7991,7 +7963,6 @@ function analyzeDeck(d, U, SC) {
   cuts.sort((a, b) => b.score - a.score || a.fit - b.fit);
   // pair each cut with the best card that does a similar job, at a similar cost, and fits better
   const inDeck = new Set(Object.values(d.cards).map(c => c.name)), used = new Set(), rej = new Set(up.rejected || []), swaps = [], ci = deckCI(d);
-  const cap = up.cap ?? null, capUnknown = new Set(), capFailed = new Set();          // the most you'd pay for one card (null: no limit), and cards skipped for having no price, or because their price lookup failed
   // options for every weak card first, then pair them up starting with the card that has the fewest
   // good options, so a like-for-like swap (ramp for ramp) isn't taken by a card that could use anything
   const plan = [];
@@ -8001,8 +7972,6 @@ function analyzeDeck(d, U, SC) {
     for (const [n, c] of U.meta) {
       if (inDeck.has(n) || used.has(n) || rej.has(cut.card.name + "→" + n) || typeOf(c.type) === "Land") continue;
       if (!upgEligible(d, c, ci)) continue;                 // the same check as the pool, against the deck as it is now
-      // a card to buy is suggested only when its price is known and within the cap; a card you own always passes
-      if (cap != null && !(allocFor(n, d.id).own > 0)) { const v = upgPrice(c); if (v == null) { (upgPriceFailed(n) ? capFailed : capUnknown).add(n); continue; } if (v > cap) continue; }
       const roles = rolesOf(c), share = fn.filter(r => roles.includes(r));
       const fillsGap = roles.some(r => gaps.low.includes(r));
       if (fn.length ? !share.length && !fillsGap : isCre ? !roles.includes("Creature") && !fillsGap : false) continue;
@@ -8039,7 +8008,7 @@ function analyzeDeck(d, U, SC) {
   if (U.theme && U.tstat.size) { const n = deckCards.filter(([, c]) => U.tstat.has(c.name)).length; if (n < 15) weak.push(`Only ${n} cards that show up in ${U.theme} decks on EDHREC, so the theme may not come together often.`); }
   const off = cuts.filter(c => c.why.some(w => /Not among|No clear job/.test(w))).length;
   if (off >= 8) weak.push(`${off} cards don't show up in ${U.cmd || "this commander"}'s EDHREC data or have no clear job. They may not be pulling their weight.`);
-  return { gaps, health, cuts, swaps, weak, capUnknown, capFailed };
+  return { gaps, health, cuts, swaps, weak };
 }
 function upgExplain(sw, U) {
   const c = sw.cut, b = sw.best, plus = [], minus = [];
@@ -8057,7 +8026,7 @@ function upgExplain(sw, U) {
   const al = allocFor(b.card.name, null);
   if (al.own && (shareCopies() || al.free)) plus.push(`You own ${al.own === 1 ? "a copy" : al.own + " copies"}${al.other ? ` (also used in ${al.where.map(w => w.name).join(", ")})` : ""}`);
   else if (al.own) minus.push(`Your copy is in ${al.where.map(w => w.name).join(", ")}`);
-  else minus.push(`You'd need to buy it (${money(upgPrice(b.card))})`);
+  else minus.push("You'd need to buy it");
   if (bIn != null && cIn != null && bIn < cIn) minus.push(`Fewer ${U.cmd} decks play it than the card it replaces`);
   return { plus, minus };
 }
@@ -8180,12 +8149,7 @@ async function drawUpgrade(d) {
   if (!st.U || st.U.key !== key) { el.innerHTML = `<p class="small muted">Looking at your deck…</p>`; st.U = await upgradeData(d); if ($("#dPane") !== el) return; }
   // the rules text the strategy check needs: while it loads, the tab shows everything but the swaps, then draws again
   const need = [...Object.values(d.cards).filter(c => !c.side), ...st.U.meta.values()].map(c => c.name).filter(n => !OPT.text.has(n) && !OPT.failed.has(n));
-  // prices still to look up (a failed lookup waits 30 s before it's tried again); with a cap the swaps wait for them, since a price still
-  // being looked up can't pass the cap; with no cap the swaps show now and the prices fill in when the lookup is done
-  const tNow = Date.now(), unpriced = [...st.U.meta.values()].filter(c => !priceKnown(priceOf(c)) && !UPRICE.has(c.name) && !(UPFAIL.has(c.name) && tNow - UPFAIL.get(c.name) < UPRETRY)).map(c => c.name);
-  const pricing = unpriced.length > 0, lookingUp = new Set(unpriced), pending = need.length > 0 || (pricing && (d.upg.cap ?? null) != null);
-  // (the names being looked up are kept, and an open Compare sheet is drawn again when the answer comes)
-  if (unpriced.length && !st.prices) { st.pricing = lookingUp; st.prices = upgCheapest(unpriced).catch(() => {}).finally(() => { st.prices = null; st.pricing = null; if (st.cmpRedraw) st.cmpRedraw(); upgRedraw(d); }); }
+  const pending = need.length > 0;
   if (need.length && !st.texts) st.texts = optTexts(need).catch(() => {}).finally(() => { st.texts = null; upgRedraw(d); });
   let SC = null; if (!pending) { try { SC = await upgStrategy(d, st.U); } catch (e) { SC = null; } if ($("#dPane") !== el) return; }     // redrawn meanwhile
   const U = st.U, A = analyzeDeck(d, U, SC), ds = deckStats(d), miss = SC ? SC.missDeck + SC.missCand : 0, cnt = (v, w) => `${v} ${w}${v === 1 ? "" : "s"}`;
@@ -8199,41 +8163,19 @@ async function drawUpgrade(d) {
     : SC.off ? `Strategy couldn't be checked: the rules text of ${cnt(SC.missDeck, "card")} in this deck couldn't be loaded from Scryfall, so these suggestions don't take the deck's strategies into account.`
     : miss ? `Strategy wasn't checked for ${cnt(miss, "card")} (${SC.missDeck} in this deck, ${SC.missCand} suggested): ${miss === 1 ? "its" : "their"} rules text couldn't be loaded from Scryfall, so ${miss === 1 ? "it is" : "they are"} judged without ${miss === 1 ? "its" : "their"} strategy.` : "";
   if (!d.upg.base && !pending) { d.upg.base = upgSnapshot(d, U, A); save(); }
-  const budget = d.upg.budget ?? null, cap = d.upg.cap ?? null, swaps = A.swaps.filter(s => !(d.upg.later || []).some(x => x.cut === s.cut.card.name && x.add === s.best.card.name));
-  // the price to buy (unknown: null, never $0), and the difference from the card going out only when both prices are known
-  swaps.forEach(s => { s.gaps = A.gaps.low; s.group = upgGroup(s, d); s.price = s.group === "buy" ? upgPrice(s.best.card) : 0; const pb = upgPrice(s.best.card), pc = priceOf(s.cut.card); s.diff = priceKnown(pb) && priceKnown(pc) ? pb - pc : null; });
-  // budget: owned upgrades cost nothing; buys picked by improvement per dollar until the budget runs out
-  const perDollar = s => s.best.gain / Math.max(0.25, s.price);                    // improvement per dollar
-  const buys = swaps.filter(s => s.group === "buy" && s.price != null).sort((a, b) => perDollar(b) - perDollar(a));
-  let spent = 0; const within = new Set();
-  for (const s of buys) if (budget == null || spent + s.price <= budget + 1e-9) { within.add(s); spent += s.price; }
+  // Upgrade suggests cards, not prices (D1C 5b): any budget or cap saved earlier stays with the deck and is ignored
+  const swaps = A.swaps.filter(s => !(d.upg.later || []).some(x => x.cut === s.cut.card.name && x.add === s.best.card.name));
+  swaps.forEach(s => { s.gaps = A.gaps.low; s.group = upgGroup(s, d); });
   const H = A.health, avgSyn = H.syn.length ? H.syn.reduce((a, b) => a + b, 0) / H.syn.length : null;
-  // cards to buy whose price isn't known (still being looked up, or unknown) can't be counted against the budget: the summary says so
-  const noPrice = swaps.filter(s => s.group === "buy" && s.price == null), nLook = noPrice.filter(s => lookingUp.has(s.best.card.name)).length, nUnk = noPrice.length - nLook;
-  const notCounted = budget == null ? "" : (nUnk ? ` ${nUnk} more ${nUnk === 1 ? "isn't" : "aren't"} counted because ${nUnk === 1 ? "its price is" : "their prices are"} unknown.` : "")
-    + (nLook ? ` ${nLook} more ${nLook === 1 ? "isn't" : "aren't"} counted yet: ${nLook === 1 ? "its price is" : "their prices are"} still being looked up.` : "");
-  const groups = [["free", "You own it", "Cards in your collection with a copy free for this deck."], ["other", "You own it, but it's in another deck", "Replacing won't touch the other deck unless you choose to move the copy."], ["buy", "To buy", budget == null ? "No budget set." : `Within your ${money(budget)} budget: ${within.size} upgrade${within.size === 1 ? "" : "s"}, ${money(spent)} total, ${money(budget - spent)} left.${notCounted}`]];
-  // the cap note counts only cards that would be suggested with no cap (as a swap's pick or one of its other options): those left out
-  // for costing more than the cap, for having no price, and those whose price lookup failed (to be tried again)
-  let capOut = null;
-  if (cap != null && !pending) {
-    const A0 = analyzeDeck(Object.assign({}, d, { upg: Object.assign({}, d.upg, { cap: null }) }), U, SC), would = new Set(A0.swaps.flatMap(s => [s.best, ...s.alts].map(o => o.card.name)));
-    const overN = [...would].filter(n => { const c = U.meta.get(n), v = c && !(allocFor(n, d.id).own > 0) ? upgPrice(c) : null; return v != null && v > cap; }).length;
-    capOut = { over: overN, unknown: [...A.capUnknown].filter(n => would.has(n)).length, failed: [...A.capFailed].filter(n => would.has(n)).length };
-  }
-  const sug = (n, w) => `${n} ${w}suggestion${n === 1 ? "" : "s"}`;
-  let capNote = !capOut ? "" : [capOut.over ? `${sug(capOut.over, "")} exceeded your ${money(cap)} cap` : "", capOut.unknown ? `${sug(capOut.unknown, "otherwise-eligible ")} had no available price` : ""].filter(Boolean).join("; ");
-  if (capNote) capNote += ".";
-  if (capOut && capOut.failed) capNote += `${capNote ? " " : ""}${sug(capOut.failed, "otherwise-eligible ")} couldn't be priced because the price lookup on Scryfall failed; ${capOut.failed === 1 ? "it" : "they"}'ll be checked again when you reopen this tab after about 30 seconds.`;
-  const swapRow = (s, i) => { const c = s.cut.card, b = s.best.card, ex = upgExplain(s, U), over = s.group === "buy" && s.price != null && !within.has(s), unk = s.group === "buy" && s.price == null;
-    return `<div class="swap ${over ? "over" : ""}">
+  const groups = [["free", "You own it", "Cards in your collection with a copy free for this deck."], ["other", "You own it, but it's in another deck", "Replacing won't touch the other deck unless you choose to move the copy."], ["buy", "To buy", "Cards you don't own yet."]];
+  const swapRow = (s, i) => { const c = s.cut.card, b = s.best.card, ex = upgExplain(s, U);
+    return `<div class="swap">
       <div class="swapcards"><button class="sc" data-sinfo="${i}|c"><img loading="lazy" src="${esc(c.img)}" alt=""><span><b>${esc(c.name)}</b><br><span class="small muted">${c.cmc || 0} mana · ${esc(typeOf(c.type))}${s.cut.roles.filter(r => r !== "Creature").length ? " · " + esc(s.cut.roles.filter(r => r !== "Creature").join(", ")) : ""}</span></span></button>
         <span class="arrow">→</span>
-        <button class="sc" data-sinfo="${i}|b"><img loading="lazy" src="${esc(b.img)}" alt=""><span><b>${esc(b.name)}</b><br><span class="small muted">${b.cmc || 0} mana · ${esc(typeOf(b.type))}${s.best.roles.filter(r => r !== "Creature").length ? " · " + esc(s.best.roles.filter(r => r !== "Creature").join(", ")) : ""} · ${money(upgPrice(b))}${upgPriceLooked(b) ? ", cheapest printing" : ""}${upgDiffText(s.diff)}</span></span></button></div>
+        <button class="sc" data-sinfo="${i}|b"><img loading="lazy" src="${esc(b.img)}" alt=""><span><b>${esc(b.name)}</b><br><span class="small muted">${b.cmc || 0} mana · ${esc(typeOf(b.type))}${s.best.roles.filter(r => r !== "Creature").length ? " · " + esc(s.best.roles.filter(r => r !== "Creature").join(", ")) : ""}</span></span></button></div>
       <div class="small"><span class="muted">Why cut:</span> ${s.cut.why.map(esc).join("; ")}.</div>
       <div class="small">${ex.plus.map(x => `<span class="up">+ ${esc(x)}</span>`).join("<br>")}${ex.minus.length ? "<br>" + ex.minus.map(x => `<span class="down">− ${esc(x)}</span>`).join("<br>") : ""}</div>
       ${upgImpactHTML(impact(s.cut, s.best), impState)}
-      ${over ? `<div class="small gold">Over your budget</div>` : unk ? `<div class="small muted">${upgPriceWhy(b, lookingUp.has(b.name))}</div>` : ""}
       <div class="row wrap" style="gap:6px"><button class="btn sm primary" data-srep="${i}">Replace</button><button class="btn sm" data-sadd="${i}">Add without cutting</button><button class="btn sm" data-scmp="${i}">Compare${s.alts.length ? " & other options" : ""}</button><button class="btn sm ghost" data-slater="${i}">Later</button><button class="btn sm ghost" data-sno="${i}">Skip</button></div>
       <div class="confirm" id="sconf-${i}" hidden></div></div>`; };
   const hist = (d.history || []).slice().reverse();
@@ -8250,17 +8192,11 @@ async function drawUpgrade(d) {
           <div class="balrow"><span class="bn">Avg. mana value</span><b class="num">${A.gaps.avg.toFixed(1)}</b><span></span><span></span><span></span></div></div></div></details>
     <details class="box" open><summary class="label">Weaknesses (${A.weak.length})</summary>
       ${A.weak.length ? `<ul class="issues">${A.weak.map(w => `<li>${esc(w)}</li>`).join("")}</ul>` : `<p class="small">Nothing stands out. The ranges are guidance, not rules.</p>`}</details>
-    <div class="box stack" style="gap:8px"><span class="label">Upgrades</span>
-      <div class="row wrap" style="gap:6px"><span class="small">Budget for cards to buy</span><span class="seg" id="uBud">${[10, 25, 50, 100].map(v => `<button data-b="${v}" aria-pressed="${budget === v}">$${v}</button>`).join("")}<button data-b="" aria-pressed="${budget == null}">Any</button></span>
-      <input type="number" id="uBudC" min="0" step="1" placeholder="Other $" style="width:100px" value="${budget != null && ![10, 25, 50, 100].includes(budget) ? budget : ""}"></div>
-      <div class="row wrap" style="gap:6px"><span class="small">Max per card</span><span class="seg" id="uCap">${[2, 5, 10, 20].map(v => `<button data-c="${v}" aria-pressed="${cap === v}">$${v}</button>`).join("")}<button data-c="" aria-pressed="${cap == null}">Any</button></span>
-      <input type="number" id="uCapC" min="0" step="0.5" placeholder="Other $" style="width:100px" value="${cap != null && ![2, 5, 10, 20].includes(cap) ? cap : ""}"></div>
-      ${cap != null && !pending ? `<p class="small muted" id="uCapNote" style="margin:0">Cards to buy are suggested only up to ${money(cap)} each; cards you own are always suggested.${capNote ? " " + capNote : ""}</p>` : ""}
-      <span class="small muted">Prices are TCGplayer market prices from Scryfall${S.meta.pricedAt ? `, updated ${esc(dayLabel(S.meta.pricedAt))}` : ""}. Cards you own count as free.</span>
+    <div class="box stack" id="uBox" style="gap:8px"><span class="label">Upgrades</span>
       ${U.src !== "EDHREC" ? `<p class="small gold" id="uSource" style="margin:0">${U.cmd ? "Suggested from cards popular in these colors, not with this commander." : U.ci ? "Suggested from cards popular in these colors." : "Suggested from cards popular in Commander decks generally."}</p>` : ""}
       ${stratLine ? `<p class="small gold" id="uStrat" style="margin:0">${esc(stratLine)}</p>` : ""}
       ${impState === "na" ? "" : `<p class="small ${impState === "fail" ? "gold" : "muted"}" id="uImpact" style="margin:0">${impState === "pending" ? "Checking each swap's bracket impact…" : impState === "fail" ? "Bracket impact couldn't be checked: the Game Changers list or the combo list didn't load. Each swap still says whether it adds a legality problem." : "Each swap says whether it adds a legality problem, and mentions the bracket only when it changes the deck's bracket evidence."}</p>`}
-      ${pending ? `<p class="small muted" id="uPending" style="margin:0">${need.length ? "Checking the deck's strategies…" : "Looking up prices…"}</p>` : (pricing ? `<p class="small muted" id="uPending" style="margin:0">Looking up prices…</p>` : "") + (swaps.length ? groups.map(([g, title, sub]) => { const list = swaps.map((s, i) => [s, i]).filter(([s]) => s.group === g); return list.length ? `<div class="group-h"><span>${title}</span><span class="num">${list.length}</span></div><p class="small muted" style="margin:2px 0 6px">${esc(sub)}</p>${list.map(([s, i]) => swapRow(s, i)).join("")}` : ""; }).join("")
+      ${pending ? `<p class="small muted" id="uPending" style="margin:0">Checking the deck's strategies…</p>` : (swaps.length ? groups.map(([g, title, sub]) => { const list = swaps.map((s, i) => [s, i]).filter(([s]) => s.group === g); return list.length ? `<div class="group-h"><span>${title}</span><span class="num">${list.length}</span></div><p class="small muted" style="margin:2px 0 6px">${esc(sub)}</p>${list.map(([s, i]) => swapRow(s, i)).join("")}` : ""; }).join("")
         : `<p class="small">${A.cuts.length ? "No better-fitting replacements found for the weaker cards right now." : "No cards stand out as weak spots."}</p>`)}
     </div>
     ${(d.upg.later || []).length ? `<details class="box"><summary class="label">Saved for later (${d.upg.later.length})</summary><div class="list">${d.upg.later.map((x, i) => `<div class="item"><div class="tap" style="cursor:default"><div class="name">${esc(x.cut)} → ${esc(x.add)}</div><div class="meta small muted">saved ${esc(dayLabel(x.at))}</div></div><div class="right"><button class="btn sm" data-lback="${i}">Show again</button></div></div>`).join("")}</div></details>` : ""}
@@ -8280,13 +8216,6 @@ async function drawUpgrade(d) {
   if (cfAt) upgScroller().scrollTop += cfAt.querySelector(".confirm").getBoundingClientRect().top - cfTop;
   // actions
   const S_ = i => swaps[+i];
-  // pressing a preset button (before its click) marks it, so that leaving an amount box this way doesn't redraw the tab under the click
-  $("#uBud").onpointerdown = $("#uCap").onpointerdown = e => { if (e.target.closest("button")) { upgTapUntil = Date.now() + 10000; upgPress = { id: e.pointerId }; } };
-  $("#uBud").onclick = e => { upgTapUntil = 0; const b = e.target.closest("button"); if (!b) return; d.upg.budget = b.dataset.b === "" ? null : +b.dataset.b; save(); drawUpgrade(d); };
-  // an amount is saved at once; the tab is drawn again a moment later, once Enter / Tab / Shift+Tab has finished (see upgRefocus)
-  $("#uBudC").onchange = e => { const v = parseFloat(e.target.value); d.upg.budget = isNaN(v) ? null : v; save(); setTimeout(() => upgAfterTap(() => drawUpgrade(d))); };
-  $("#uCap").onclick = e => { upgTapUntil = 0; const b = e.target.closest("button"); if (!b) return; d.upg.cap = b.dataset.c === "" ? null : +b.dataset.c; save(); drawUpgrade(d); };
-  $("#uCapC").onchange = e => { const v = parseFloat(e.target.value); d.upg.cap = isNaN(v) || v < 0 ? null : v; save(); setTimeout(() => upgAfterTap(() => drawUpgrade(d))); };
   el.querySelectorAll("[data-srep]").forEach(b => b.onclick = () => upgConfirm(d, S_(b.dataset.srep), +b.dataset.srep, "replace"));
   el.querySelectorAll("[data-sadd]").forEach(b => b.onclick = () => { applyUpgrade(d, S_(b.dataset.sadd), "add"); drawUpgrade(d); });
   el.querySelectorAll("[data-scmp]").forEach(b => b.onclick = () => swapCompareSheet(d, S_(b.dataset.scmp), U));      // each option's impact is worked out when Compare opens
@@ -8395,8 +8324,8 @@ const twoCardAll = d => CMB.data ? deckCombos(d, CMB.data).included.filter(o => 
 const twoCardCombos = d => { const a = twoCardAll(d); return a && a.filter(o => !o.needs.length && o.gives.some(comboWins)); };
 const twoCardOther = d => { const a = twoCardAll(d); return a && a.filter(o => o.needs.length || !o.gives.some(comboWins)); };
 function applyUpgrade(d, s, how, moveFrom) {
-  // what was paid: the price shown for it (its cheapest printing when that's where the price came from); unknown stays null, never $0; owned cards are $0
-  const h = { text: "", price: s.group === "buy" ? upgPrice(s.best.card) : 0, cut: s.cut.card.name, add: s.best.card.name };
+  // (no price is recorded: Upgrade doesn't price cards. Changes recorded before D1C 5b may still carry one; it isn't shown)
+  const h = { text: "", cut: s.cut.card.name, add: s.best.card.name };
   if (how === "replace") {
     const k = s.cut.key, c = d.cards[k]; if (!c) return;
     h.out = { key: k, card: Object.assign({}, c, { qty: 1 }) };
@@ -8432,16 +8361,13 @@ function upgReport(d, U, A) {
   const b = d.upg.base; if (!b) return "";
   const now = upgSnapshot(d, U, A), since = (d.history || []).slice(d.upg.baseHist || 0).filter(h => h.at >= b.at);
   const acc = since.filter(h => (h.out || h.in) && !h.undone), rej = since.filter(h => h.skip);
-  // a change saves price 0 for a card you owned and null for one bought at an unknown price: those are counted apart, never as $0
-  const cost = acc.reduce((a, h) => a + (priceKnown(h.price) ? h.price : 0), 0), unk = acc.filter(h => !priceKnown(h.price)).length, paid = acc.some(h => priceKnown(h.price) && h.price > 0);
-  const unkTxt = unk ? `${unk} with an unknown price` : "", buyTxt = !unk ? `cards to buy ${money(cost)}` : paid ? `cards to buy ${money(cost)}, plus ${unkTxt}` : `cards to buy: ${unkTxt}`;
   const rows = (A.gaps.ranges || []).map(([r]) => r).filter(r => (b.n[r] || 0) !== (now.n[r] || 0) || ["Ramp", "Card draw", "Removal", "Board wipe", "Land"].includes(r));
-  return `<div class="small"><b>Since ${esc(dayLabel(b.at))}</b> · ${acc.length} change${acc.length === 1 ? "" : "s"} made, ${rej.length} skipped · ${buyTxt}</div>
+  return `<div class="small"><b>Since ${esc(dayLabel(b.at))}</b> · ${acc.length} change${acc.length === 1 ? "" : "s"} made, ${rej.length} skipped</div>
     ${rows.length ? `<div class="baltable" style="margin-top:6px"><div class="balrow head small muted"><span>Role</span><span>Before</span><span>Now</span><span></span><span></span></div>${rows.map(r => `<div class="balrow"><span class="bn">${esc(r)}</span><span class="num">${b.n[r] || 0}</span><b class="num">${now.n[r] || 0}</b><span class="small ${(now.n[r] || 0) > (b.n[r] || 0) ? "up" : (now.n[r] || 0) < (b.n[r] || 0) ? "down" : "muted"}">${(now.n[r] || 0) - (b.n[r] || 0) ? ((now.n[r] || 0) - (b.n[r] || 0) > 0 ? "+" : "") + ((now.n[r] || 0) - (b.n[r] || 0)) : ""}</span><span></span></div>`).join("")}</div>` : ""}
     <div class="small" style="margin-top:6px">Average mana value ${b.avg.toFixed(2)} → ${now.avg.toFixed(2)} · ${upgValueLine(d, b)}${b.syn != null && now.syn != null ? ` · average synergy with ${esc(U.cmd || "")} ${sgn(b.syn)} → ${sgn(now.syn)}` : ""}${b.inData != null && U.cmd ? ` · cards in ${esc(U.cmd)}'s EDHREC data ${b.inData} → ${now.inData}` : ""}</div>
     <div class="small" style="margin-top:4px">Mana curve (0 to 7+): ${b.curve.join(" ")} → ${now.curve.join(" ")}</div>
     ${b.weak.length ? `<div class="small" style="margin-top:4px">Weak spots at the start: ${b.weak.length}; now: ${now.weak.length}.</div>` : ""}
-    ${acc.length ? `<div class="small" style="margin-top:4px"><b>Changes:</b><br>${acc.map(h => esc(h.text) + (!priceKnown(h.price) ? " (price unknown)" : h.price ? ` (${money(h.price)})` : "")).join("<br>")}</div>` : ""}
+    ${acc.length ? `<div class="small" style="margin-top:4px"><b>Changes:</b><br>${acc.map(h => esc(h.text)).join("<br>")}</div>` : ""}
     ${rej.length ? `<div class="small" style="margin-top:4px"><b>Skipped:</b><br>${rej.map(h => esc(h.text.replace(/^Skipped: /, ""))).join("<br>")}</div>` : ""}`;
 }
 function swapCompareSheet(d, s, U) {      // a suggested swap: the card out next to the card in (not the deck-vs-deck compareSheet below)
@@ -8453,12 +8379,8 @@ function swapCompareSheet(d, s, U) {      // a suggested swap: the card out next
   // each option's impact, worked out now on a copy of the deck as it is; an option can't be applied while its bracket impact isn't known yet
   const state = () => d.format !== "commander" ? "na" : BRK.lists && CMB.data ? "ok" : st.impErr ? "fail" : "pending";
   const impHTML = () => { const base = upgImpactBase(d), stt = state(); return all.map((x, i) => `<div data-cimp="${i}">${upgImpactHTML(upgImpact(d, c.key, x.card, base), stt)}</div>`); };
-  // an option's price as the swap row shows it (its cheapest printing's when that's where it came from), the difference only when both
-  // prices are known, and, when a price isn't shown, why (the row's words); drawn again when a price lookup answers. k: -1 the card going out
-  const priceCell = k => { const x = k < 0 ? c : all[k], isCut = k < 0, pr = isCut ? priceOf(x.card) : upgPrice(x.card), pc = priceOf(c.card), dif = !isCut && priceKnown(pr) && priceKnown(pc) ? pr - pc : null;
-    return { price: `${money(pr)}${!isCut && upgPriceLooked(x.card) ? ", cheapest printing" : ""}${upgDiffText(dif)}`, why: upgPriceWhy(x.card, !isCut && !!st.prices && !!st.pricing && st.pricing.has(x.card.name), isCut) }; };
   const col = (x, isCut) => { const st = x.st, incl = st && st.pot ? st.num / st.pot : null, al = isCut ? null : allocFor(x.card.name, d.id);
-    const k = isCut ? -1 : all.indexOf(x), pc = priceCell(k), mv = (x.card.cmc || 0) - (c.card.cmc || 0);
+    const mv = (x.card.cmc || 0) - (c.card.cmc || 0);
     return `<div class="cmpcol"><img src="${esc(x.card.imgN || x.card.img)}" alt=""><b>${esc(x.card.name)}</b>
       <div class="kv small"><span>Mana value</span><span class="num">${x.card.cmc || 0}${isCut ? "" : ` (${mv > 0 ? "+" : ""}${mv})`}</span></div>
       <div class="kv small"><span>Colors</span><span>${ciPips(x.card.ci)}</span></div>
@@ -8467,7 +8389,6 @@ function swapCompareSheet(d, s, U) {      // a suggested swap: the card out next
       <div class="kv small"><span>Synergy</span><span class="num">${sgn(st ? st.syn : null)}</span></div>
       <div class="kv small"><span>In ${esc(U.cmd || "")} decks</span><span class="num">${pct0(incl)}</span></div>
       ${U.theme ? `<div class="kv small"><span>In ${esc(U.theme)} decks</span><span class="num">${pct0(U.tstat.size ? U.tstat.get(x.card.name) || 0 : null)}</span></div>` : ""}
-      <div class="kv small"><span>Price</span><span class="num" data-cprice="${k}">${pc.price}</span></div><div class="small muted" data-cwhy="${k}"${pc.why ? "" : " hidden"}>${esc(pc.why)}</div>
       <div class="kv small"><span>Yours</span><span>${isCut ? "in this deck" : al.own ? (shareCopies() || al.free ? `own ${al.own}` : `own ${al.own}, in ${esc(al.where.map(w => w.name).join(", "))}`) : "not owned"}</span></div></div>`; };
   openSheet(`<h2>Compare</h2><p class="small muted">Replacing ${esc(c.card.name)}. Pick the option that suits your deck; the best match isn't right for every deck.</p>
     <div class="cmpgrid">${col(c, true)}${all.map(x => col(x, false)).join("")}</div>
@@ -8475,12 +8396,9 @@ function swapCompareSheet(d, s, U) {      // a suggested swap: the card out next
       <div data-cslot="${i}"></div>
       <div class="row wrap" style="gap:6px;margin-top:6px"><button class="btn sm primary" data-cpick="${i}">Replace with this</button><button class="btn sm" data-cadd="${i}">Add without cutting</button></div></div>`; }).join("")}
       <button class="btn ghost" id="cKeep">Keep ${esc(c.card.name)} (stop suggesting it)</button></div>`, () => { st.cmpRedraw = null; if (changed && tab === "decks") renderDeck(d); });
-  // the impact lines, and the buttons held until the impact is known; drawn again when the bracket data arrives (or fails); and the prices,
-  // drawn again when a price lookup answers
+  // the impact lines, and the buttons held until the impact is known; drawn again when the bracket data arrives (or fails)
   const fill = () => { const h = impHTML(), wait = state() === "pending";
     document.querySelectorAll("[data-cslot]").forEach(e => e.innerHTML = h[+e.dataset.cslot]);
-    document.querySelectorAll("[data-cprice]").forEach(e => { const pc = priceCell(+e.dataset.cprice), w = document.querySelector(`[data-cwhy="${e.dataset.cprice}"]`);
-      e.innerHTML = pc.price; if (w) { w.textContent = pc.why; w.hidden = !pc.why; } });
     document.querySelectorAll("[data-cpick], [data-cadd]").forEach(b => { b.disabled = wait; b.title = wait ? "Checking this swap's impact first" : ""; }); };
   fill(); st.cmpRedraw = () => { if (document.querySelector("[data-cslot]")) fill(); else st.cmpRedraw = null; };
   document.querySelectorAll("[data-cpick]").forEach(b => b.onclick = () => { const x = all[+b.dataset.cpick]; changed = true; applyUpgrade(d, Object.assign({}, s, { best: x, group: upgGroup({ best: x }, d) }), "replace"); closeSheet(); });

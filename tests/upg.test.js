@@ -49,10 +49,9 @@ const EDH = { "commanders/ghalta-primal-hunger": { panels: { taglinks: [{ value:
   ok(/Why cut: Only in 5% of Ghalta, Primal Hunger decks/.test(t) && /\+ In 64% of Ghalta, Primal Hunger decks vs 5%/.test(t), "explains the cut and the benefit with real numbers");
   const groupsTxt = await p.$$eval("#dPane .group-h", g => g.map(x => x.textContent.replace(/\d+$/, "").trim()));
   ok(groupsTxt.includes("You own it") && groupsTxt.includes("To buy"), "grouped: You own it / In another deck / To buy: " + groupsTxt.join(", "));
-  // budget
-  await p.click('#uBud [data-b="10"]'); await p.waitForTimeout(600); t = await pane();
-  const m = t.match(/Within your \$10\.00 budget: (\d+) upgrades?, \$([\d.]+) total, \$([\d.]+) left/);
-  ok(m && +m[2] <= 10 && Math.abs(+m[2] + +m[3] - 10) < 0.01, `budget $10: ${m ? m[0] : "?"}`);
+  // no prices (D1C 5b): no budget or cap controls, no price on a swap, no total; a budget saved earlier is ignored
+  t = await pane();
+  ok(!(await p.$("#uBud")) && !(await p.$("#uCap")) && !/\$\d/.test(await p.$$eval(".swap", a => a.map(x => x.textContent).join(" "))), "no budget or price-limit controls, and no prices on the suggested swaps");
   // replace with confirmation; other deck untouched
   const btnIdx = async (re, attr) => p.evaluate(([re, attr]) => { const sw = [...document.querySelectorAll(".swap")].find(s => new RegExp(re).test([...s.querySelectorAll(".sc b")].map(b => b.textContent).join(" → "))); return sw ? sw.querySelector(`[${attr}]`).getAttribute(attr) : null; }, [re, attr]);
   // Compare on a swap shows the card out next to the card in (it used to open the deck-vs-deck comparison instead)
@@ -96,8 +95,9 @@ const EDH = { "commanders/ghalta-primal-hunger": { panels: { taglinks: [{ value:
   ok(deck.includes("Mind Stone") && !deck.includes("Nature's Lore"), "undo from history works for an earlier change too");
   await p.evaluate(() => { deckTab.gh = "upgrade"; renderDeck(S.decks.gh); }); await p.waitForTimeout(900);
   await p.screenshot({ path: "upg_phone.png", fullPage: true });
-  await p.evaluate(() => { S.decks.gh.upg.budget = 0.4; renderDeck(S.decks.gh); }); await p.waitForTimeout(600);
-  const tb = (await p.evaluate(() => document.querySelector("#dPane").textContent)).replace(/\s+/g, " ");
-  ok(/Within your \$0\.40 budget: 0 upgrades, \$0\.00 total, \$0\.40 left/.test(tb) && /Over your budget/.test(tb), "a $0.40 budget: the $0.50 Elvish Mystic is marked over budget, totals add up");
+  const sw0 = await p.$$eval(".swap .sc b", a => a.map(x => x.textContent).join("|"));
+  await p.evaluate(() => { S.decks.gh.upg.budget = 0.4; S.decks.gh.upg.cap = 0.1; renderDeck(S.decks.gh); }); await p.waitForTimeout(600);
+  const tb = (await p.evaluate(() => document.querySelector("#dPane").textContent)).replace(/\s+/g, " "), sw1 = await p.$$eval(".swap .sc b", a => a.map(x => x.textContent).join("|"));
+  ok(sw1 === sw0 && !/budget|Over your/i.test(tb), "a budget and a price limit saved earlier ($0.40, $0.10) are ignored: the same suggestions, nothing about a budget");
   await b.close(); srv.kill();
 })();

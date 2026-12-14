@@ -1,9 +1,9 @@
 // Stage 2K-6-4: closing the Upgrade tab's Compare sheet without doing anything in it (its Close button, or a tap on the background)
-// leaves the tab as it was: an open Replace confirmation, the sections you opened and your place on the page, with the prices current
+// leaves the tab as it was: an open Replace confirmation, the sections you opened and your place on the page
 // (an update that arrives while the sheet is open is drawn behind it); the deck view isn't drawn again, and the sheet's own updates
 // stop. Its buttons (Replace with this, Add, Keep) still change the deck, close it and draw the deck view again, and can be taken back.
 // Real data: the Brago deck and its prices (real_decks_fixture.js, read only; Scryfall Oracle Cards bulk data, Nov 16, 2026), the
-// candidates' real prices, Commander Spellbook's combos and Scryfall's 53 Game Changers (the data block is upg_budget.test.js's).
+// candidates' real prices, Commander Spellbook's combos and Scryfall's 53 Game Changers (the data block was first written for upg_budget.test.js, removed in D1C 5b).
 // SYNTHETIC: the EDHREC figures, what Scryfall's cheapest-printing search answers (Thran Dynamo $1.95), and the moments the answers arrive.
 const { chromium, devices } = require("playwright"); const { spawn } = require("child_process");
 const ok = (c, m) => { console.log(c ? "ok  " : "FAIL", m); if (!c) process.exitCode = 1; };
@@ -57,7 +57,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     await p.waitForSelector('#dTabs [data-t="upgrade"]'); await p.waitForTimeout(200);
     return { p, errs, M, context };
   };
-  const settled = p => p.waitForFunction(() => document.querySelector("#uCap") && !document.querySelector("#uPending") && !/Checking each/.test((document.querySelector("#uImpact") || {}).textContent || "Checking each"), null, { timeout: 30000 }).then(() => p.waitForTimeout(300));
+  const settled = p => p.waitForFunction(() => document.querySelector("#uBox") && !document.querySelector("#uPending") && !/Checking each/.test((document.querySelector("#uImpact") || {}).textContent || "Checking each"), null, { timeout: 30000 }).then(() => p.waitForTimeout(300));
   const answered = async (M, k) => { for (let i = 0; i < 300 && !M[k]; i++) await sleep(100); await sleep(900); return !!M[k]; };
   const note = p => p.evaluate(() => (document.querySelector("#uCapNote") || {}).textContent || null);
   const buySub = p => p.evaluate(() => { const h = [...document.querySelectorAll(".group-h")].find(x => /To buy/.test(x.textContent)); return h ? h.nextElementSibling.textContent : null; });
@@ -81,9 +81,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   const COMP = { viewport: { width: 1280, height: 900 } }, PHONE = { ...devices["Pixel 7"] };
   try {
     // 1. a plain close (the Close button, or a tap on the background) with a Replace confirmation open, a section opened and the page
-    //    scrolled: everything stays as it was, the deck view isn't drawn again, and the prices are current, at both widths, with no price
-    //    update while the sheet is open and with one (released by the test while the sheet is open)
-    for (const [vw, ctx] of [["computer", COMP], ["phone", PHONE]]) for (const how of ["Close", "background"]) for (const priced of [false, true]) {
+    //    scrolled: everything stays as it was and the deck view isn't drawn again, at both widths (Upgrade has no prices since D1C 5b, so
+    //    the case of prices arriving while the sheet is open is gone)
+    for (const [vw, ctx] of [["computer", COMP], ["phone", PHONE]]) for (const how of ["Close", "background"]) for (const priced of [false]) {
       const g = gates(); const { p, errs, M, context } = await open({}, priced ? { hold: g.d.hold } : {}, ctx);
       await p.click('#dTabs [data-t="upgrade"]'); if (priced) await waitLooking(p); else await settled(p);
       const r = await rowOf(p, "Cyclonic Rift"); await p.click(`[data-srep="${r.i}"]`); await p.waitForTimeout(150);
@@ -97,7 +97,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
       const tag = `${vw}, ${how}${priced ? ", prices arriving while open" : ""}`;
       ok(JSON.stringify(after.confirm) === JSON.stringify(["Dour Port-Mage → Cyclonic Rift"]) && JSON.stringify(after.open) === JSON.stringify(before.open) && before.open.length >= 3 && Math.abs(after.scroll - before.scroll) <= 2,
         `${tag}: after closing, the Replace confirmation is still open, the sections are as they were (${after.open.join(", ")}) and the page didn't move (${before.scroll} → ${after.scroll} px)`);
-      ok(n === 0 && !(await p.evaluate(() => document.querySelector("#sheetRoot").textContent)) && /\$1\.95, cheapest printing \(\+\$0\.85\)/.test(thr.text) && !(await p.$("#uPending")), `${tag}: the deck view wasn't drawn again on closing (${n} redraws); the sheet is gone; Thran Dynamo's price is current`);
+      ok(n === 0 && !(await p.evaluate(() => document.querySelector("#sheetRoot").textContent)) && !!thr && !(await p.$("#uPending")), `${tag}: the deck view wasn't drawn again on closing (${n} redraws); the sheet is gone; Thran Dynamo's swap is still listed`);
       ok(!errs.length, `${tag}: no errors` + (errs.length ? ": " + errs[0] : "")); await context.close(); }
 
     // 2. nothing of the sheet is left updating: closed while the bracket data is still to come; when it arrives the tab shows it, the sheet
