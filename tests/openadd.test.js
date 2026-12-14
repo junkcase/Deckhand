@@ -26,8 +26,11 @@ const newest = n => ALL.filter(c => c.name === n)[0];
   ok(/2× Sol Ring/.test(await dc()) && /2×/.test(await sheet()), "+ adds a copy to the deck");
   await p.click("#cDeckDec"); await p.waitForTimeout(150);
   ok(/1× Sol Ring/.test(await dc()), "− takes one away");
-  await p.click("#cDeckPrint"); await p.waitForTimeout(500);
-  await p.evaluate(() => [...document.querySelectorAll("#cDeckPrintBox .prints button[data-i]")].find(t => /LTC/i.test(t.textContent)).click()); await p.waitForTimeout(400);
+  await p.click("#cDeckPrint");
+  // the printings have loaded (a condition, not a fixed time: the list comes from Scryfall and can wait behind a background price check)
+  await p.waitForFunction(() => [...document.querySelectorAll("#cDeckPrintBox .prints button[data-i]")].some(t => /LTC/i.test(t.textContent)), null, { timeout: 10000 }).catch(() => {});
+  await p.evaluate(() => [...document.querySelectorAll("#cDeckPrintBox .prints button[data-i]")].find(t => /LTC/i.test(t.textContent)).click());
+  await p.waitForFunction(() => Object.values(S.decks.d.cards).some(c => c.name === "Sol Ring" && /ltc/i.test(c.set)), null, { timeout: 5000 }).catch(() => {}); await p.waitForTimeout(150);
   ok(/1× Sol Ring LTC/.test(await dc()), "change the printing right there");
   await p.click("#cDeckDel"); await p.waitForTimeout(150);
   ok(await dc() === "" && /Removed from Krenko/.test(await sheet()), "Remove from deck, with a way to put it back");
