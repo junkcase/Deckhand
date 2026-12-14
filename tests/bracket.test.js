@@ -1,4 +1,5 @@
 // Commander bracket check and deck value history on the Balance tab.
+const { allNewRules } = require("./rules_day.js");
 const { chromium, devices } = require("playwright"); const { spawn } = require("child_process");
 const ok = (c, m) => { console.log(c ? "ok  " : "FAIL", m); if (!c) process.exitCode = 1; };
 const FIX = require("./real_decks_fixture.js");                                                  // read only: the 11 real decks
@@ -21,6 +22,7 @@ async function run(opts, shot) {
     if (u.includes("/cards/search")) { if (/is:gamechanger|otag:/.test(u)) qs.push(u); const L = /is:gamechanger/.test(u) ? GC : /otag:extra-turn/.test(u) ? XT : /otag:mass-land-denial/.test(u) ? MLD : []; return J({ object: "list", has_more: false, data: L.map(name => ({ name })) }); }
     if (u.includes("/cards/collection")) return J({ data: [], not_found: [] });
     r.fulfill({ status: 404, headers: { "Access-Control-Allow-Origin": "*" }, body: "{}" }); });
+  await allNewRules(p);                                   // its made-up value history is all under the current price rules
   await p.goto("http://127.0.0.1:8790/app_real.html"); await p.waitForTimeout(500);
   const R = {};
   const setDeck = cards => p.evaluate(cards => {

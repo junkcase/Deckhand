@@ -1588,13 +1588,38 @@ async function refreshPrices(quiet) {
   finally { refreshing = false; VERIFY.paused = false; verifyKick(); if (tab === "coll") whenNotTyping(() => { if (tab === "coll") render(); else updRefreshBtn(); }); else updRefreshBtn(); }
 }
 function updRefreshBtn() { const b = $("#cRefresh"); if (b) { b.disabled = refreshing; b.textContent = refreshing ? refreshMsg : "Update prices"; } }
-function spark(vals) {
+// split: the index of the first value worked out under different rules (value history: PRICE_RULES_DAY); the line breaks there,
+// with a dashed mark, instead of joining two values that weren't counted the same way
+function spark(vals, split = 0) {
   if (vals.length < 2) return "";
   const W = 300, H = 64, min = Math.min(...vals), max = Math.max(...vals), span = max - min || 1;
   const pts = vals.map((v, i) => [i / (vals.length - 1) * W, H - 6 - (v - min) / span * (H - 12)]);
-  const d = pts.map((p, i) => (i ? "L" : "M") + p[0].toFixed(1) + " " + p[1].toFixed(1)).join(" ");
+  const path = a => a.map((p, i) => (i ? "L" : "M") + p[0].toFixed(1) + " " + p[1].toFixed(1)).join(" ");
+  const area = a => a.length > 1 ? `<path class="ar" d="${path(a)} L${a.at(-1)[0].toFixed(1)} ${H} L${a[0][0].toFixed(1)} ${H} Z"/>` : "";
+  const parts = split > 0 && split < pts.length ? [pts.slice(0, split), pts.slice(split)] : [pts];
+  const mark = parts.length > 1 ? (x => `<line class="gd" stroke-dasharray="3 3" x1="${x}" x2="${x}" y1="0" y2="${H}"/>`)(((pts[split - 1][0] + pts[split][0]) / 2).toFixed(1)) : "";
   return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
-    <line class="gd" x1="0" x2="${W}" y1="${H - 6}" y2="${H - 6}"/><path class="ar" d="${d} L${W} ${H} L0 ${H} Z"/><path class="ln" d="${d}"/></svg>`;
+    <line class="gd" x1="0" x2="${W}" y1="${H - 6}" y2="${H - 6}"/>${mark}${parts.map(a => area(a) + (a.length > 1 ? `<path class="ln" d="${path(a)}"/>` : `<circle class="ln" cx="${a[0][0].toFixed(1)}" cy="${a[0][1].toFixed(1)}" r="1.5"/>`)).join("")}</svg>`;
+}
+// A value history ([{d, v}], oldest first) around PRICE_RULES_DAY: values from before it were worked out under the earlier price rules,
+// so they're never compared with later ones. The chart breaks at that day; "since", 7 and 30 days and low/high count only the latest
+// stretch; a change reaching back past the day says so. The stored history itself is unchanged.
+function valueHistory(pts) {
+  const cut = pts.findIndex(x => x.d >= PRICE_RULES_DAY), split = cut > 0 ? cut : 0, seg = split ? pts.slice(split) : pts;
+  const change = days => { if (seg.length < 2) return split ? "split" : null; const base = today() - days; let t = null; for (const x of seg) { if (x.d <= base) t = x; else break; }
+    return t ? seg.at(-1).v - t.v : split && pts[0].d <= base ? "split" : null; };
+  return { split, seg, ruleDay: split ? seg[0].d : null, change };
+}
+function valueHistoryHTML(label, pts, foot = "") {
+  const H = valueHistory(pts), seg = H.seg, vals = seg.map(x => x.v), ruleTxt = H.split ? `price rules changed ${dayStr(PRICE_RULES_DAY)}` : "";
+  const head = seg.length >= 2 ? `<span class="num small ${vals.at(-1) >= vals[0] ? "up" : "down"}">${signed(vals.at(-1) - vals[0])} since ${dayStr(seg[0].d)}</span>`
+    : `<span class="small muted">${ruleTxt}: changes count from then</span>`;
+  return `<div class="box"><div class="kv"><span class="label">${esc(label)}</span>${head}</div>${spark(pts.map(x => x.v), H.split)}
+    <div class="row wrap small" style="gap:4px 14px">${[[7, "7 days"], [30, "30 days"]].map(([n, l]) => { const c = H.change(n);
+      return c === "split" ? `<span class="muted">${l}: not comparable (${ruleTxt})</span>` : c == null ? `<span class="muted">${l}: not enough history yet</span>` : `<span>${l}: <b class="num ${c > 0 ? "up" : c < 0 ? "down" : ""}">${signed(c)}</b></span>`; }).join("")}
+      ${foot === "lowhigh" ? `<span class="muted">Low <span class="num">${money(Math.min(...vals))}</span> · High <span class="num">${money(Math.max(...vals))}</span></span>` : ""}</div>
+    ${H.split ? `<span class="small muted">The dashed line marks ${dayStr(PRICE_RULES_DAY)}, when Deckhand started counting prices a new way (what you own at its own printing, the rest at the cheapest printing). Values on either side aren't compared.</span>` : ""}
+    ${foot && foot !== "lowhigh" ? `<span class="small muted">${foot}</span>` : ""}</div>`;
 }
 
 /* ---------- toast ---------- */
@@ -1801,11 +1826,8 @@ function collStats(binder) {
   return { sets, nSets: Object.keys(sets).length, rar, noPrice, top, recent, when };
 }
 // value change over the last n days from the saved daily totals; null when the history doesn't reach back that far
-function histChange(days) {
-  const h = S.hist; if (h.length < 2) return null;
-  const base = today() - days; let then = null; for (const x of h) { if (x.d <= base) then = x; else break; }
-  return then ? h.at(-1).v - then.v : null;
-}
+// the collection's value change over N days: null without enough history, "split" when that reaches back past PRICE_RULES_DAY
+function histChange(days) { return S.hist.length < 2 ? null : valueHistory(S.hist).change(days); }
 const chipsHTML = chips => !chips.length ? "" : `<span class="muted">Showing only</span>${chips.map(([k, l]) => `<button class="chip" data-fx="${esc(k)}" aria-label="Remove filter: ${esc(l)}">${esc(l)} ✕</button>`).join("")}${chips.length > 1 ? `<button class="linkbtn small" data-fx="__all">Clear all</button>` : ""}`;
 // after any filter change: redraw the list, the chips and the Filters button without rebuilding the panel (keeps focus while typing)
 function collFiltersChanged(st) {
@@ -2172,10 +2194,7 @@ function renderColl() {
     ${hasSeal ? `<button class="box tap sealbox" id="cSealBox"><div class="kv"><span class="label grow">Sealed products</span><span class="linkbtn small">See all</span></div>
       <div class="kv small"><span><b class="num">${seal.n.toLocaleString()}</b> sealed${seal.opened ? ` · ${seal.opened} opened` : ""}</span><b class="num gold">${money(seal.value)}</b></div>
       ${seal.paidN ? `<div class="kv small"><span class="muted">Paid ${money(seal.paid)}</span><b class="num ${seal.paidNow >= seal.paid ? "up" : "down"}">${signed(seal.paidNow - seal.paid)}</b></div>` : ""}</button>` : ""}
-    ${cv.binder === "all" ? (histVals.length >= 2 ? `<div class="box"><div class="kv"><span class="label">Collection value</span>
-        <span class="num small ${histVals.at(-1) >= histVals[0] ? "up" : "down"}">${signed(histVals.at(-1) - histVals[0])} since ${dayStr(S.hist[0].d)}</span></div>${spark(histVals)}
-        <div class="row wrap small" style="gap:4px 14px">${[[7, "7 days"], [30, "30 days"]].map(([n, l]) => { const c = histChange(n); return c == null ? `<span class="muted">${l}: not enough history yet</span>` : `<span>${l}: <b class="num ${c > 0 ? "up" : c < 0 ? "down" : ""}">${signed(c)}</b></span>`; }).join("")}
-          <span class="muted">Low <span class="num">${money(Math.min(...histVals))}</span> · High <span class="num">${money(Math.max(...histVals))}</span></span></div></div>`
+    ${cv.binder === "all" ? (histVals.length >= 2 ? valueHistoryHTML("Collection value", S.hist, "lowhigh")
       : `<p class="small muted" style="margin:0">Your value chart starts after prices update on two different days. Deckhand updates them automatically once a day when you open it.</p>`) : ""}
     ${moversHTML()}
     <div class="row"><input type="search" id="cq" class="grow" placeholder="Filter cards" aria-label="Filter by name, set or type" title="Filter by name, set or type" value="${esc(cv.q)}">
@@ -6868,10 +6887,7 @@ function drawRecList(d) {
 function deckValueHTML(d) {
   const h = (d.vh || []).filter(x => Array.isArray(x)), cur = deckValue(d);
   if (h.length < 2) return `<div class="box"><span class="label">Deck value</span><p class="small muted" style="margin:4px 0 0">Now ${dvSpan(d, cur)}. The value chart starts once prices have updated on two different days (Deckhand updates them once a day when it's open).</p></div>`;
-  const vals = h.map(x => x[1]), chg = days => { const base = today() - days; let t = null; for (const x of h) { if (x[0] <= base) t = x; else break; } return t ? vals.at(-1) - t[1] : null; };
-  return `<div class="box"><div class="kv"><span class="label">Deck value</span><span class="num small ${vals.at(-1) >= vals[0] ? "up" : "down"}">${signed(vals.at(-1) - vals[0])} since ${dayStr(h[0][0])}</span></div>${spark(vals)}
-    <div class="row wrap small" style="gap:4px 14px">${[[7, "7 days"], [30, "30 days"]].map(([n, l]) => { const c = chg(n); return c == null ? `<span class="muted">${l}: not enough history yet</span>` : `<span>${l}: <b class="num ${c > 0 ? "up" : c < 0 ? "down" : ""}">${signed(c)}</b></span>`; }).join("")}</div>
-    <span class="small muted">TCGplayer market prices from Scryfall, once a day. Includes cards you added or took out.</span></div>`;
+  return valueHistoryHTML("Deck value", h.map(x => ({ d: x[0], v: x[1] })), "TCGplayer market prices from Scryfall, once a day. Includes cards you added or took out.");
 }
 /* Commander bracket check (Wizards' Commander Brackets): Game Changers (Scryfall's is:gamechanger, its copy of the official list), mass land denial
    and extra turns (Scryfall's community tags otag:mass-land-denial, otag:extra-turn), and two-card combos from the Commander Spellbook copy.

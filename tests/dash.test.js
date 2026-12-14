@@ -1,4 +1,5 @@
 // Collection dashboard: the numbers come from stored cards, tiles lead to the matching cards, nothing invented.
+const { allNewRules } = require("./rules_day.js");
 const { chromium, devices } = require("playwright"); const { spawn } = require("child_process");
 const ok = (c, m) => { console.log(c ? "ok  " : "FAIL", m); if (!c) process.exitCode = 1; };
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
@@ -11,6 +12,7 @@ async function run(ctxOpts, shot) {
   p.on("pageerror", e => errs.push(e.message)); p.on("console", m => { if (m.type() === "error" && !/Failed to load resource|fetching the script/.test(m.text())) errs.push(m.text()); });
   await p.route("https://cards.scryfall.io/**", r => r.fulfill({ status: 200, contentType: "image/png", body: PNG }));
   await p.route("https://api.scryfall.com/**", r => r.fulfill({ status: 404, headers: { "Access-Control-Allow-Origin": "*" }, body: "{}" }));
+  await allNewRules(p);                                   // its made-up value history is all under the current price rules
   await p.goto("http://127.0.0.1:9602/app_real.html"); await p.waitForTimeout(500);
   const R = {};
   // empty state still the welcome screen
