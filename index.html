@@ -868,7 +868,7 @@ function pickCheapest(prints, oid) {
 const PRICE_SRC = "TCGplayer market via Scryfall";
 // The day (today() units) these price rules took effect in the released app. Fixed: set to the release day when this is released,
 // never computed while running, never moved afterwards. Values saved before it (deck value history, Upgrade snapshots) used the earlier rules.
-const PRICE_RULES_DAY = 20799;          // 2026-12-12: placeholder until release day is set
+const PRICE_RULES_DAY = 20801;          // 2026-12-14, the release day of these rules. Never change it.
 const PR = (v, status, how, finish, from, why = null) => ({ v, status, why, how, finish, from: from ? { id: from.id, set: from.set, num: from.num, lang: from.lang } : null, src: PRICE_SRC });
 // ctx (all optional): cheapest(card) → the cheapest-printing answer (default: the shared service, which looks it up if needed);
 // english(set, num) → the English printing with that set and number (default: a stored English price, priceFrom "en");
